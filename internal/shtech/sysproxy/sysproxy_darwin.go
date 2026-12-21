@@ -1,0 +1,133 @@
+//go:build darwin
+
+package sysproxy
+
+import (
+	"encoding/json"
+	"fmt"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+)
+
+func activeService() (string, error) {
+	out, err := exec.Command("networksetup", "-listallnetworkservices").Output()
+	if err != nil {
+		return "", err
+	}
+	for _, line := range strings.Split(string(out), "\n")[1:] {
+		svc := strings.TrimSpace(line)
+		if svc != "" && !strings.HasPrefix(svc, "*") {
+			if svc == "Wi-Fi" || svc == "Ethernet" {
+				return svc, nil
+			}
+		}
+	}
+	for _, line := range strings.Split(string(out), "\n")[1:] {
+		svc := strings.TrimSpace(line)
+		if svc != "" && !strings.HasPrefix(svc, "*") {
+			return svc, nil
+		}
+	}
+	return "", fmt.Errorf("no active macOS network service found")
+}
+
+func queryService(svc string) State {
+	st := State{Service: svc}
+	if out, err := exec.Command("networksetup", "-getwebproxy", svc).Output(); err == nil {
+		var server, port string
+		for _, line := range strings.Split(string(out), "\n") {
+			if strings.HasPrefix(line, "Enabled: Yes") {
+				st.Enabled = true
+			} else if strings.HasPrefix(line, "Server: ") {
+				server = strings.TrimSpace(strings.TrimPrefix(line, "Server: "))
+			} else if strings.HasPrefix(line, "Port: ") {
+				port = strings.TrimSpace(strings.TrimPrefix(line, "Port: "))
+			}
+		}
+		if server != "" && port != "" {
+			st.Server = net.JoinHostPort(server, port)
+		}
+	}
+	if out, err := exec.Command("networksetup", "-getproxybypassdomains", svc).Output(); err == nil {
+		domains := strings.Fields(string(out))
+		st.Override = strings.Join(domains, ";")
+	}
+	return st
+}
+
+func currentOS() (State, error) {
+	svc, err := activeService()
+	if err != nil {
+		return State{}, err
+	}
+	return queryService(svc), nil
+}
+
+func applyOS(prevFile, httpBind, bypass string) (bool, State, error) {
+	svc, err := activeService()
+	if err != nil {
+		return false, State{}, err
+	}
+	prev := queryService(svc)
+	if _, err := os.Stat(prevFile); os.IsNotExist(err) {
+		_ = os.MkdirAll(filepath.Dir(prevFile), 0o700)
+		raw, _ := json.Marshal(prev)
+		_ = os.WriteFile(prevFile, raw, 0o600)
+	}
+	host, port, err := net.SplitHostPort(httpBind)
+	if err != nil {
+		return false, prev, err
+	}
+	if err := exec.Command("networksetup", "-setwebproxy", svc, host, port).Run(); err != nil {
+		return false, prev, err
+	}
+	_ = exec.Command("networksetup", "-setsecurewebproxy", svc, host, port).Run()
+	_ = exec.Command("networksetup", "-setwebproxystate", svc, "on").Run()
+	_ = exec.Command("networksetup", "-setsecurewebproxystate", svc, "on").Run()
+	bypassArgs := []string{"-setproxybypassdomains", svc}
+	for _, item := range strings.Split(bypass, ";") {
+		item = strings.TrimSpace(item)
+		if item != "" && item != "<local>" {
+			bypassArgs = append(bypassArgs, item)
+		}
+	}
+	_ = exec.Command("networksetup", bypassArgs...).Run()
+	return true, prev, nil
+}
+
+func restoreOS(prevFile string) (bool, error) {
+	raw, err := os.ReadFile(prevFile)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	var prev State
+	if err := json.Unmarshal(raw, &prev); err != nil {
+		return false, err
+	}
+	svc := prev.Service
+	if svc == "" {
+		svc, err = activeService()
+		if err != nil {
+			return false, err
+		}
+	}
+	if prev.Enabled && prev.Server != "" {
+		if host, port, err := net.SplitHostPort(prev.Server); err == nil {
+			_ = exec.Command("networksetup", "-setwebproxy", svc, host, port).Run()
+			_ = exec.Command("networksetup", "-setsecurewebproxy", svc, host, port).Run()
+			_ = exec.Command("networksetup", "-setwebproxystate", svc, "on").Run()
+			_ = exec.Command("networksetup", "-setsecurewebproxystate", svc, "on").Run()
+		}
+	} else {
+		_ = exec.Command("networksetup", "-setwebproxystate", svc, "off").Run()
+		_ = exec.Command("networksetup", "-setsecurewebproxystate", svc, "off").Run()
+	}
+	_ = os.Remove(prevFile)
+	return true, nil
+}

@@ -1,0 +1,571 @@
+package engine
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	atrustclient "github.com/mythologyli/zju-connect/client/atrust"
+	"github.com/mythologyli/zju-connect/client/atrust/auth"
+	"github.com/mythologyli/zju-connect/dial"
+	"github.com/mythologyli/zju-connect/internal/hook_func"
+	upstreamlog "github.com/mythologyli/zju-connect/log"
+	"github.com/mythologyli/zju-connect/resolve"
+	"github.com/mythologyli/zju-connect/service"
+	"github.com/mythologyli/zju-connect/stack/tcptunnel"
+	"github.com/mythologyli/zju-connect/underlay"
+
+	"github.com/mythologyli/zju-connect/internal/shtech/cas"
+	"github.com/mythologyli/zju-connect/internal/shtech/clash"
+	"github.com/mythologyli/zju-connect/internal/shtech/config"
+	"github.com/mythologyli/zju-connect/internal/shtech/cred"
+	"github.com/mythologyli/zju-connect/internal/shtech/dnsfallback"
+	"github.com/mythologyli/zju-connect/internal/shtech/lock"
+	"github.com/mythologyli/zju-connect/internal/shtech/obs"
+	"github.com/mythologyli/zju-connect/internal/shtech/probe"
+	"github.com/mythologyli/zju-connect/internal/shtech/runtime"
+	"github.com/mythologyli/zju-connect/internal/shtech/sysproxy"
+)
+
+type State string
+
+const (
+	StateInit       State = "INIT"
+	StateAuth       State = "AUTH"
+	StateConnecting State = "CONNECTING"
+	StateHealthy    State = "HEALTHY"
+	StateDegraded   State = "DEGRADED"
+	StateRecovering State = "RECOVERING"
+	StateStopped    State = "STOPPED"
+	StateFailed     State = "FAILED"
+)
+
+type Engine struct {
+	cfg     config.Config
+	logger  *obs.Logger
+	version string
+	exePath string
+
+	mu            sync.RWMutex
+	state         State
+	startedAt     time.Time
+	gatewayDNS    string
+	virtualIP     string
+	lastError     string
+	lastErrorAt   time.Time
+	lastProbe     *probe.DualResult
+	lastProbeAt   time.Time
+	activeClient  *atrustclient.Client
+	clashStatus   clash.Status
+	proxyManaged  bool
+	lastReloginAt time.Time
+}
+
+func New(cfg config.Config, logger *obs.Logger, version string) *Engine {
+	exe, _ := os.Executable()
+	return &Engine{
+		cfg:     cfg,
+		logger:  logger,
+		version: version,
+		exePath: exe,
+		state:   StateInit,
+	}
+}
+
+func (e *Engine) setState(next State, traceID, reason string) {
+	e.mu.Lock()
+	prev := e.state
+	e.state = next
+	e.mu.Unlock()
+	if prev != next {
+		e.logger.Info("engine", "state_change", fmt.Sprintf("%s -> %s (%s)", prev, next, reason),
+			slog.String("trace_id", traceID),
+			slog.String("prev_state", string(prev)),
+			slog.String("next_state", string(next)),
+		)
+	}
+}
+
+func (e *Engine) recordError(err error) {
+	if err == nil {
+		return
+	}
+	e.mu.Lock()
+	e.lastError = obs.Redact(err.Error())
+	e.lastErrorAt = time.Now()
+	e.mu.Unlock()
+}
+
+func (e *Engine) snapshot(ctrl *runtime.Server) runtime.Info {
+	e.mu.RLock()
+	info := runtime.Info{
+		PID:         os.Getpid(),
+		Executable:  e.exePath,
+		Version:     e.version,
+		StartedAt:   e.startedAt,
+		State:       string(e.state),
+		ProxyMode:   e.cfg.ProxyMode,
+		HTTPBind:    e.cfg.HTTPBind,
+		SocksBind:   e.cfg.SocksBind,
+		GatewayDNS:  e.gatewayDNS,
+		VirtualIP:   e.virtualIP,
+		LastError:   e.lastError,
+		LastErrorAt: e.lastErrorAt,
+		LastProbe:   e.lastProbe,
+		LastProbeAt: e.lastProbeAt,
+	}
+	if e.activeClient != nil {
+		snap := e.activeClient.NodeStatus()
+		info.Nodes = &snap
+	}
+	cs := e.clashStatus
+	info.Clash = &cs
+	e.mu.RUnlock()
+
+	if ctrl != nil {
+		info.ControlAddr = ctrl.Addr()
+		info.Token = ctrl.Token()
+	}
+	if sp, err := sysproxy.Current(); err == nil {
+		info.SystemProxy = &sp
+	}
+	return info
+}
+
+func DomainsCacheFile(stateDir string) string {
+	return filepath.Join(stateDir, "domains.json")
+}
+
+func saveDomainsCache(stateDir string, domains []string) error {
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		return err
+	}
+	raw, err := json.MarshalIndent(domains, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(DomainsCacheFile(stateDir), raw, 0o600)
+}
+
+func (e *Engine) applyProxyPolicy(traceID string) {
+	cs := clash.Inspect(filepath.Base(e.exePath))
+	e.mu.Lock()
+	e.clashStatus = cs
+	e.mu.Unlock()
+
+	switch e.cfg.ProxyMode {
+	case config.ProxyModeOff:
+		return
+	case config.ProxyModeGlobal:
+		changed, prev, err := sysproxy.Apply(e.cfg.PrevProxyFile(), e.cfg.HTTPBind, config.DefaultProxyBypassWin)
+		if err != nil {
+			e.logger.Error("proxy", "apply_failed", "failed to apply global system proxy",
+				slog.String("trace_id", traceID), slog.String("err", err.Error()))
+			return
+		}
+		if changed {
+			e.mu.Lock()
+			e.proxyManaged = true
+			e.mu.Unlock()
+			e.logger.Info("proxy", "apply_global", fmt.Sprintf("system HTTP proxy set to %s (prev enabled=%v server=%q)", e.cfg.HTTPBind, prev.Enabled, prev.Server),
+				slog.String("trace_id", traceID))
+		}
+	case config.ProxyModeAuto:
+		if cs.Running {
+			if e.proxyManaged {
+				if restored, err := sysproxy.Restore(e.cfg.PrevProxyFile()); err == nil && restored {
+					e.mu.Lock()
+					e.proxyManaged = false
+					e.mu.Unlock()
+					e.logger.Info("proxy", "restore_for_clash", "Clash detected; restored system proxy", slog.String("trace_id", traceID))
+				}
+			}
+			e.logger.Info("proxy", "skip_clash_running", fmt.Sprintf("Clash detected (%s); leaving system proxy untouched", cs.Summary),
+				slog.String("trace_id", traceID))
+			if !cs.HasAuthCIDR || !cs.HasVPNRule || !cs.HasIDSRule {
+				e.logger.Warn("clash", "missing_direct_rules", fmt.Sprintf("Clash config missing recommended DIRECT rules: %s", cs.Summary),
+					slog.String("trace_id", traceID), slog.String("config_path", cs.ConfigPath))
+			}
+			return
+		}
+		changed, prev, err := sysproxy.Apply(e.cfg.PrevProxyFile(), e.cfg.HTTPBind, config.DefaultProxyBypassWin)
+		if err != nil {
+			e.logger.Error("proxy", "apply_failed", "failed to auto-enable system proxy",
+				slog.String("trace_id", traceID), slog.String("err", err.Error()))
+			return
+		}
+		if changed {
+			e.mu.Lock()
+			e.proxyManaged = true
+			e.mu.Unlock()
+			e.logger.Info("proxy", "apply_auto", fmt.Sprintf("no Clash running; system HTTP proxy set to %s (prev enabled=%v server=%q)", e.cfg.HTTPBind, prev.Enabled, prev.Server),
+				slog.String("trace_id", traceID))
+		}
+	}
+}
+
+func (e *Engine) restoreProxyIfManaged(traceID string) {
+	restored, err := sysproxy.Restore(e.cfg.PrevProxyFile())
+	if err != nil {
+		e.logger.Error("proxy", "restore_failed", "failed to restore previous system proxy",
+			slog.String("trace_id", traceID), slog.String("err", err.Error()))
+		return
+	}
+	if restored {
+		e.logger.Info("proxy", "restored", "restored previous system proxy state", slog.String("trace_id", traceID))
+	}
+}
+
+type sessionHandle struct {
+	client *atrustclient.Client
+	close  func()
+}
+
+func (e *Engine) startSession(ctx context.Context, traceID string, dnsAddr string, forceRelogin bool) (*sessionHandle, error) {
+	startTime := time.Now()
+	hook_func.ResetTerminalFuncs()
+
+	var clientData []byte
+	if forceRelogin {
+		if _, err := os.Stat(e.cfg.ClientDataFile()); err == nil {
+			backup := e.cfg.ClientDataFile() + ".bak-invalid-" + time.Now().Format("20060102-150405")
+			if err := os.Rename(e.cfg.ClientDataFile(), backup); err != nil {
+				e.logger.Warn("auth", "backup_session_failed", "failed to backup expired client-data",
+					slog.String("trace_id", traceID), slog.String("err", err.Error()))
+			} else {
+				e.logger.Info("auth", "session_cleared", fmt.Sprintf("backed up expired session to %s", filepath.Base(backup)),
+					slog.String("trace_id", traceID))
+			}
+		}
+	} else {
+		if raw, err := os.ReadFile(e.cfg.ClientDataFile()); err == nil {
+			clientData = raw
+		}
+	}
+
+	underlayDialer, err := underlay.New(underlay.Options{
+		AutoDetect:     true,
+		LocalDNSServer: dnsAddr,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("create underlay dialer: %w", err)
+	}
+
+	var casTicket string
+	if forceRelogin || len(clientData) == 0 {
+		e.setState(StateAuth, traceID, "authenticating via ShanghaiTech CAS")
+		creds, credErr := cred.Load(e.cfg.StateDir)
+		if credErr != nil {
+			e.logger.Warn("auth", "no_saved_credentials", "no saved credentials found; falling back to upstream interactive CAS prompt (run 'shtech-connect login' to save securely)",
+				slog.String("trace_id", traceID))
+		} else {
+			res, loginErr := cas.Login(ctx, creds.Username, creds.Password, e.cfg.ServerAddress)
+			if loginErr != nil {
+				_ = underlayDialer.Close()
+				if errors.Is(loginErr, cas.ErrCaptchaRequired) {
+					return nil, fmt.Errorf("CAPTCHA_REQUIRED: %w", loginErr)
+				}
+				return nil, fmt.Errorf("CAS login failed: %w", loginErr)
+			}
+			casTicket = res.Ticket
+			e.logger.Info("auth", "cas_ticket_acquired", fmt.Sprintf("acquired CAS ticket using %s credentials", creds.Source),
+				slog.String("trace_id", traceID))
+		}
+	}
+
+	loginMethod, err := auth.NewLoginMethod(auth.LoginMethodOptions{
+		AuthType:  e.cfg.AuthType,
+		Domain:    e.cfg.LoginDomain,
+		CASTicket: casTicket,
+	})
+	if err != nil {
+		_ = underlayDialer.Close()
+		return nil, fmt.Errorf("configure aTrust login: %w", err)
+	}
+
+	vpnClient := atrustclient.NewClient(atrustclient.ClientOptions{
+		UnderlayDialer: underlayDialer,
+	})
+
+	e.setState(StateConnecting, traceID, "connecting to aTrust gateway")
+	newClientData, err := vpnClient.Setup(atrustclient.SetupOptions{
+		ServerAddress:            e.cfg.ServerAddress,
+		ServerPort:               e.cfg.ServerPort,
+		LoginMethod:              loginMethod,
+		ClientData:               clientData,
+		BestNodesRefreshInterval: time.Duration(e.cfg.NodeRefreshSeconds) * time.Second,
+	})
+	if err != nil {
+		vpnClient.Close()
+		_ = underlayDialer.Close()
+		return nil, fmt.Errorf("aTrust setup failed: %w", err)
+	}
+
+	if err := os.WriteFile(e.cfg.ClientDataFile(), newClientData, 0o600); err != nil {
+		e.logger.Warn("auth", "save_client_data_failed", "failed to save session cache",
+			slog.String("trace_id", traceID), slog.String("err", err.Error()))
+	}
+
+	ipResources, _ := vpnClient.IPResources()
+	domainResources, _ := vpnClient.DomainResources()
+	dnsResource, _ := vpnClient.DNSResource()
+
+	if len(domainResources) > 0 {
+		domains := make([]string, 0, len(domainResources))
+		for d := range domainResources {
+			domains = append(domains, d)
+		}
+		if err := saveDomainsCache(e.cfg.StateDir, domains); err != nil {
+			e.logger.Warn("clash", "domains_cache_failed", "failed to cache domains list for export-clash-rules",
+				slog.String("trace_id", traceID), slog.String("err", err.Error()))
+		} else {
+			e.logger.Info("clash", "domains_cached", fmt.Sprintf("cached %d campus/journal domains from server resource list", len(domains)),
+				slog.String("trace_id", traceID))
+		}
+	}
+
+	vpnStack, err := tcptunnel.NewStack(vpnClient)
+	if err != nil {
+		vpnClient.Close()
+		_ = underlayDialer.Close()
+		return nil, fmt.Errorf("TCP tunnel stack setup failed: %w", err)
+	}
+
+	remoteDNSServer, err := vpnClient.DNSServer()
+	useRemoteDNS := true
+	if err != nil {
+		useRemoteDNS = false
+		remoteDNSServer = "10.10.0.21"
+		e.logger.Warn("dns", "no_server_dns", "server provided no remote DNS; disabling remote DNS", slog.String("trace_id", traceID))
+	} else {
+		e.logger.Info("dns", "dns_configured", fmt.Sprintf("remote_dns=%s (via=vpn) fallback_dns=%s (via=direct)", remoteDNSServer, e.cfg.SecondaryDNS),
+			slog.String("trace_id", traceID))
+	}
+
+	vpnResolver := resolve.NewResolver(
+		vpnStack,
+		remoteDNSServer,
+		e.cfg.SecondaryDNS,
+		e.cfg.DNSTTL,
+		domainResources,
+		dnsResource,
+		useRemoteDNS,
+	)
+	localResolver := service.NewDnsServer(vpnResolver, []string{remoteDNSServer, e.cfg.SecondaryDNS})
+	vpnStack.SetupResolve(localResolver)
+	vpnStack.SetupIPPool(vpnResolver.IPPool)
+	go vpnStack.Run()
+
+	vpnDialer := dial.NewDialer(vpnStack, vpnResolver, ipResources, false, "")
+	go service.ServeSocks5(e.cfg.SocksBind, vpnDialer, vpnResolver, "", "")
+	go service.ServeHTTP(e.cfg.HTTPBind, vpnDialer)
+
+	keepAliveCtx, keepAliveCancel := context.WithCancel(context.Background())
+	if useRemoteDNS {
+		go service.KeepAlive(keepAliveCtx, vpnResolver, vpnDialer, "")
+	}
+
+	var vip string
+	if ip, err := vpnClient.IP(); err == nil {
+		vip = ip.String()
+	}
+	e.mu.Lock()
+	e.activeClient = vpnClient
+	e.virtualIP = vip
+	e.mu.Unlock()
+
+	e.logger.Info("engine", "session_started",
+		fmt.Sprintf("VPN started virtual_ip=%s http=%s socks5=%s", vip, e.cfg.HTTPBind, e.cfg.SocksBind),
+		slog.String("trace_id", traceID),
+		slog.Int64("duration_ms", time.Since(startTime).Milliseconds()),
+	)
+
+	var closeOnce sync.Once
+	closeFn := func() {
+		closeOnce.Do(func() {
+			keepAliveCancel()
+			_ = hook_func.ExecTerminalFunc(context.Background())
+			vpnResolver.Close()
+			vpnClient.Close()
+			_ = underlayDialer.Close()
+			e.mu.Lock()
+			e.activeClient = nil
+			e.mu.Unlock()
+		})
+	}
+	return &sessionHandle{client: vpnClient, close: closeFn}, nil
+}
+
+func (e *Engine) Run(ctx context.Context) error {
+	upstreamlog.SetOutput(e.logger.BridgeWriter("upstream"))
+	if e.cfg.Debug {
+		upstreamlog.EnableDebug()
+	}
+
+	fileLock, acquired, err := lock.Acquire(e.cfg.LockFile())
+	if err != nil {
+		return err
+	}
+	if !acquired {
+		return fmt.Errorf("another shtech-connect instance is already running (lock=%s)", e.cfg.LockFile())
+	}
+	defer fileLock.Release()
+
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	traceID := obs.NewTraceID()
+	e.mu.Lock()
+	e.startedAt = time.Now()
+	e.clashStatus = clash.Inspect(filepath.Base(e.exePath))
+	e.mu.Unlock()
+
+	dnsSrv, err := dnsfallback.Start(e.cfg.ServerAddress, e.cfg.GatewayFallbackIP, func(level, msg string) {
+		if level == "warn" {
+			e.logger.Warn("dns", "gateway_dns_fallback", msg, slog.String("trace_id", traceID))
+		} else {
+			e.logger.Info("dns", "gateway_dns_resolved", msg, slog.String("trace_id", traceID))
+		}
+	})
+	if err != nil {
+		return err
+	}
+	defer dnsSrv.Close()
+	e.mu.Lock()
+	e.gatewayDNS = dnsSrv.Addr()
+	e.mu.Unlock()
+
+	var ctrl *runtime.Server
+	ctrl, err = runtime.StartServer(
+		func() runtime.Info { return e.snapshot(ctrl) },
+		func() {
+			e.logger.Info("engine", "shutdown_requested", "shutdown requested via control endpoint")
+			cancel()
+		},
+	)
+	if err != nil {
+		return fmt.Errorf("start control server: %w", err)
+	}
+	defer ctrl.Close()
+	defer func() { _ = os.Remove(e.cfg.RuntimeFile()) }()
+
+	persistRuntime := func() {
+		if err := runtime.WriteInfo(e.cfg.RuntimeFile(), e.snapshot(ctrl)); err != nil {
+			e.logger.Warn("engine", "runtime_write_failed", "failed to write runtime.json", slog.String("err", err.Error()))
+		}
+	}
+	persistRuntime()
+	defer e.restoreProxyIfManaged(traceID)
+
+	sess, err := e.startSession(runCtx, traceID, dnsSrv.Addr(), false)
+	if err != nil {
+		e.recordError(err)
+		e.setState(StateFailed, traceID, err.Error())
+		persistRuntime()
+		return err
+	}
+	defer func() {
+		if sess != nil {
+			sess.close()
+		}
+	}()
+
+	time.Sleep(300 * time.Millisecond)
+	e.checkAndUpdate(traceID, persistRuntime)
+
+	ticker := time.NewTicker(time.Duration(e.cfg.WatchIntervalSec) * time.Second)
+	defer ticker.Stop()
+
+	consecutiveFails := 0
+	for {
+		select {
+		case <-runCtx.Done():
+			e.setState(StateStopped, traceID, "shutdown signal received")
+			persistRuntime()
+			return nil
+		case <-ticker.C:
+			pt := obs.NewTraceID()
+			res := e.checkAndUpdate(pt, persistRuntime)
+			if res.OK {
+				consecutiveFails = 0
+				continue
+			}
+			consecutiveFails++
+			e.logger.Warn("probe", "probe_failed",
+				fmt.Sprintf("consecutive=%d/%d code=%s http=%q socks5=%q",
+					consecutiveFails, e.cfg.WatchMaxFails, res.Code, res.HTTP.Message, res.SOCKS5.Message),
+				slog.String("trace_id", pt),
+			)
+			needRelogin := res.Code == probe.CodeAuthExpired
+			if !needRelogin && consecutiveFails < e.cfg.WatchMaxFails {
+				e.setState(StateDegraded, pt, fmt.Sprintf("probe failed (%s)", res.Code))
+				persistRuntime()
+				continue
+			}
+			if needRelogin {
+				e.mu.RLock()
+				last := e.lastReloginAt
+				e.mu.RUnlock()
+				if !last.IsZero() && time.Since(last) < time.Duration(e.cfg.ReloginCooldownSec)*time.Second {
+					e.logger.Warn("auth", "relogin_cooldown",
+						fmt.Sprintf("invalid SID detected but relogin cooldown active (%ds remaining)", e.cfg.ReloginCooldownSec-int(time.Since(last).Seconds())),
+						slog.String("trace_id", pt))
+					continue
+				}
+				e.mu.Lock()
+				e.lastReloginAt = time.Now()
+				e.mu.Unlock()
+			}
+			e.setState(StateRecovering, pt, fmt.Sprintf("recovering (code=%s relogin=%t)", res.Code, needRelogin))
+			persistRuntime()
+			if sess != nil {
+				sess.close()
+				sess = nil
+			}
+			time.Sleep(500 * time.Millisecond)
+			newSess, recErr := e.startSession(runCtx, pt, dnsSrv.Addr(), needRelogin)
+			if recErr != nil {
+				e.recordError(recErr)
+				e.setState(StateDegraded, pt, recErr.Error())
+				e.logger.Error("engine", "recover_failed", "recovery failed",
+					slog.String("trace_id", pt), slog.String("err", recErr.Error()))
+				if strings.Contains(recErr.Error(), "CAPTCHA_REQUIRED") {
+					return recErr
+				}
+				persistRuntime()
+				continue
+			}
+			sess = newSess
+			consecutiveFails = 0
+			time.Sleep(300 * time.Millisecond)
+			e.checkAndUpdate(pt, persistRuntime)
+		}
+	}
+}
+
+func (e *Engine) checkAndUpdate(traceID string, persist func()) probe.DualResult {
+	res := probe.ProbeBoth(e.cfg.HTTPBind, e.cfg.SocksBind, e.cfg.ProbeTarget, 8*time.Second)
+	e.mu.Lock()
+	e.lastProbe = &res
+	e.lastProbeAt = time.Now()
+	e.mu.Unlock()
+	if res.OK {
+		e.setState(StateHealthy, traceID, fmt.Sprintf("http=%dms socks5=%dms", res.HTTP.LatencyMS, res.SOCKS5.LatencyMS))
+		e.applyProxyPolicy(traceID)
+	} else {
+		e.recordError(fmt.Errorf("probe %s: http=%s socks5=%s", res.Code, res.HTTP.Message, res.SOCKS5.Message))
+	}
+	persist()
+	return res
+}
+
+// Unused helper guard for keeping net import tidy across platforms.
+var _ = net.IPv4zero
