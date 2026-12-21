@@ -100,3 +100,37 @@ func TestLoginWithMockCAS(t *testing.T) {
 		t.Fatalf("expected login URL in error: %v", err)
 	}
 }
+
+func TestLoginReportsAuthFailedAndErrorTipWithoutRedirect(t *testing.T) {
+	status := http.StatusUnauthorized
+	body := `<html><body><span id="showErrorTip">您提供的用户名或者密码有误</span></body></html>`
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/authserver/login":
+			_, _ = w.Write([]byte(`<form id="pwdFromId"><input id="pwdEncryptSalt" value="1234567890123456"><input name="cllt" value="userNameLogin"><input name="passwordText"></form>`))
+		case r.Method == http.MethodGet && r.URL.Path == "/authserver/checkNeedCaptcha.htl":
+			_, _ = w.Write([]byte(`{"isNeed":false}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/authserver/login":
+			w.WriteHeader(status)
+			_, _ = w.Write([]byte(body))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	_, err := LoginWithBase(context.Background(), srv.URL, srv.URL+"/authserver/login", "2026000001", "wrong-pw", "vpn.shanghaitech.edu.cn", srv.Client().Transport)
+	if !errors.Is(err, ErrAuthFailed) {
+		t.Fatalf("expected ErrAuthFailed, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "HTTP 401") || !strings.Contains(err.Error(), "您提供的用户名或者密码有误") {
+		t.Fatalf("expected status and showErrorTip in error, got %v", err)
+	}
+
+	status = http.StatusOK
+	body = `<html><body>no tip here</body></html>`
+	_, err = LoginWithBase(context.Background(), srv.URL, srv.URL+"/authserver/login", "2026000001", "wrong-pw", "vpn.shanghaitech.edu.cn", srv.Client().Transport)
+	if !errors.Is(err, ErrAuthFailed) || !strings.Contains(err.Error(), "HTTP 200") {
+		t.Fatalf("expected ErrAuthFailed HTTP 200, got %v", err)
+	}
+}

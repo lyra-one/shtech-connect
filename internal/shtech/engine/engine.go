@@ -246,14 +246,15 @@ type sessionHandle struct {
 func (e *Engine) acquireCASCallback(ctx context.Context, traceID string) (string, error) {
 	e.setState(StateAuth, traceID, "authenticating via ShanghaiTech CAS")
 	creds, credErr := cred.Load(e.cfg.StateDir)
+	var interactiveReader *bufio.Reader
 	if credErr != nil {
 		if !term.IsTerminal(int(os.Stdin.Fd())) {
 			return "", errors.New("AUTH_NO_CREDENTIALS: 未保存登录凭据（请先运行 shtech-connect login 或设置环境变量 SHTECH_USERNAME / SHTECH_PASSWORD）")
 		}
 		e.logger.Warn("auth", "no_saved_credentials", "未检测到已保存凭据，正在提示输入学号与密码", slog.String("trace_id", traceID))
-		reader := bufio.NewReader(os.Stdin)
+		interactiveReader = bufio.NewReader(os.Stdin)
 		fmt.Print("上科大学号：")
-		username, readErr := reader.ReadString('\n')
+		username, readErr := interactiveReader.ReadString('\n')
 		if readErr != nil {
 			return "", fmt.Errorf("AUTH_NO_CREDENTIALS: 读取学号失败：%w", readErr)
 		}
@@ -268,8 +269,25 @@ func (e *Engine) acquireCASCallback(ctx context.Context, traceID string) (string
 			return "", errors.New("AUTH_NO_CREDENTIALS: 学号或密码为空")
 		}
 		creds = cred.Credentials{Username: username, Password: string(pwBytes), Source: "interactive"}
-		fmt.Print("是否安全保存至系统凭据库以便后续自动登录？[Y/n]：")
-		answer, _ := reader.ReadString('\n')
+	}
+	res, loginErr := cas.Login(ctx, creds.Username, creds.Password, e.cfg.ServerAddress)
+	if loginErr != nil {
+		if errors.Is(loginErr, cas.ErrCaptchaRequired) {
+			return "", fmt.Errorf("CAPTCHA_REQUIRED: %w", loginErr)
+		}
+		if errors.Is(loginErr, cas.ErrAuthFailed) {
+			if creds.Source == "interactive" {
+				return "", fmt.Errorf("CAS login failed (credentials NOT saved): %w", loginErr)
+			}
+			return "", fmt.Errorf("CAS login failed with saved credentials (%s); run 'shtech-connect logout' and verify credentials in browser before 'shtech-connect login': %w", creds.Source, loginErr)
+		}
+		return "", fmt.Errorf("CAS login failed: %w", loginErr)
+	}
+	// Only persist interactive credentials after CAS verifies them, so a typo
+	// is never replayed into the 3-strike captcha lockout on subsequent runs.
+	if creds.Source == "interactive" && interactiveReader != nil {
+		fmt.Print("登录验证成功，是否安全保存至系统凭据库以便后续自动登录？[Y/n]：")
+		answer, _ := interactiveReader.ReadString('\n')
 		answer = strings.ToLower(strings.TrimSpace(answer))
 		if answer == "" || answer == "y" || answer == "yes" {
 			if loc, saveErr := cred.Save(e.cfg.StateDir, creds.Username, creds.Password); saveErr == nil {
@@ -279,13 +297,6 @@ func (e *Engine) acquireCASCallback(ctx context.Context, traceID string) (string
 					slog.String("trace_id", traceID), slog.String("err", saveErr.Error()))
 			}
 		}
-	}
-	res, loginErr := cas.Login(ctx, creds.Username, creds.Password, e.cfg.ServerAddress)
-	if loginErr != nil {
-		if errors.Is(loginErr, cas.ErrCaptchaRequired) {
-			return "", fmt.Errorf("CAPTCHA_REQUIRED: %w", loginErr)
-		}
-		return "", fmt.Errorf("CAS login failed: %w", loginErr)
 	}
 	e.logger.Info("auth", "cas_ticket_acquired", fmt.Sprintf("acquired CAS ticket using %s credentials", creds.Source),
 		slog.String("trace_id", traceID))
@@ -601,7 +612,7 @@ func (e *Engine) Run(ctx context.Context) error {
 				e.setState(StateDegraded, pt, recErr.Error())
 				e.logger.Error("engine", "recover_failed", "recovery failed",
 					slog.String("trace_id", pt), slog.String("err", recErr.Error()))
-				if strings.Contains(recErr.Error(), "CAPTCHA_REQUIRED") {
+				if strings.Contains(recErr.Error(), "CAPTCHA_REQUIRED") || strings.Contains(recErr.Error(), "CAS_AUTH_FAILED") {
 					return recErr
 				}
 				persistRuntime()

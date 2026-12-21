@@ -32,6 +32,7 @@ const (
 var (
 	ErrCaptchaRequired = errors.New("CAPTCHA_REQUIRED")
 	ErrFormChanged     = errors.New("CAS_FORM_CHANGED")
+	ErrAuthFailed      = errors.New("CAS_AUTH_FAILED")
 	ErrInvalidCallback = errors.New("CAS_INVALID_CALLBACK")
 )
 
@@ -115,6 +116,52 @@ func randomSaltString(length int) (string, error) {
 		out[i] = saltAlphabet[n.Int64()]
 	}
 	return string(out), nil
+}
+
+func extractErrorTip(body []byte) string {
+	doc, err := html.Parse(bytes.NewReader(body))
+	if err != nil {
+		return ""
+	}
+	var collectText func(*html.Node, *strings.Builder)
+	collectText = func(n *html.Node, b *strings.Builder) {
+		if n.Type == html.TextNode {
+			b.WriteString(n.Data)
+		}
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			collectText(c, b)
+		}
+	}
+	candidates := map[string]int{
+		"showErrorTip": 1,
+		"errorMsg":     2,
+		"msg":          3,
+	}
+	bestRank := 99
+	bestText := ""
+	var walk func(*html.Node)
+	walk = func(n *html.Node) {
+		if n.Type == html.ElementNode {
+			if rank, ok := candidates[attrVal(n, "id")]; ok && rank < bestRank {
+				var b strings.Builder
+				collectText(n, &b)
+				text := strings.Join(strings.Fields(b.String()), " ")
+				if text != "" {
+					runes := []rune(text)
+					if len(runes) > 160 {
+						text = string(runes[:160]) + "..."
+					}
+					bestRank = rank
+					bestText = text
+				}
+			}
+		}
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			walk(c)
+		}
+	}
+	walk(doc)
+	return bestText
 }
 
 func NormalizeCallback(location string, expectedHost string) (Result, error) {
@@ -243,6 +290,15 @@ func LoginWithBase(ctx context.Context, baseURL, loginURL, username, password, e
 	if err != nil {
 		return Result{}, fmt.Errorf("submit CAS login: %w", err)
 	}
+	location := resp3.Header.Get("Location")
+	if location == "" {
+		body3, _ := io.ReadAll(io.LimitReader(resp3.Body, 256*1024))
+		_ = resp3.Body.Close()
+		if tip := extractErrorTip(body3); tip != "" {
+			return Result{}, fmt.Errorf("%w: HTTP %d (%s)", ErrAuthFailed, resp3.StatusCode, tip)
+		}
+		return Result{}, fmt.Errorf("%w: HTTP %d (no redirect Location)", ErrAuthFailed, resp3.StatusCode)
+	}
 	_ = resp3.Body.Close()
-	return NormalizeCallback(resp3.Header.Get("Location"), expectedVPNHost)
+	return NormalizeCallback(location, expectedVPNHost)
 }
