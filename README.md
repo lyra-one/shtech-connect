@@ -4,6 +4,25 @@
 
 # shtech-connect
 
+<p align="center">
+  <a href="https://github.com/lyra-one/shtech-connect/releases/latest">
+    <img src="https://img.shields.io/github/v/release/lyra-one/shtech-connect?color=9E1F32&label=Release" alt="Latest Release">
+  </a>
+  <a href="https://github.com/lyra-one/shtech-connect/actions/workflows/release.yml">
+    <img src="https://github.com/lyra-one/shtech-connect/actions/workflows/release.yml/badge.svg" alt="Release CI">
+  </a>
+  <a href="go.mod">
+    <img src="https://img.shields.io/github/go-mod/go-version/lyra-one/shtech-connect?color=00ADD8" alt="Go Version">
+  </a>
+  <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-555555" alt="Platforms">
+  <a href="LICENSE">
+    <img src="https://img.shields.io/badge/License-AGPL--3.0-9E1F32" alt="AGPL-3.0">
+  </a>
+  <a href="https://github.com/Mythologyli/zju-connect">
+    <img src="https://img.shields.io/badge/Upstream-zju--connect%20v1.3.1-DFBE7B" alt="Upstream zju-connect">
+  </a>
+</p>
+
 上海科技大学 aTrust VPN 单文件跨平台命令行客户端，基于 [`Mythologyli/zju-connect v1.3.1`](https://github.com/Mythologyli/zju-connect) 构建（[AGPL-3.0](LICENSE)）。
 
 > 图标 [`assets/shtech-connect.svg`](assets/shtech-connect.svg) 为借鉴上科大视觉风格绘制的原创矢量图标；本项目为非官方开源工具，与上海科技大学无隶属关系。
