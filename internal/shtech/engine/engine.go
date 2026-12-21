@@ -36,6 +36,7 @@ import (
 	"github.com/mythologyli/zju-connect/internal/shtech/probe"
 	"github.com/mythologyli/zju-connect/internal/shtech/runtime"
 	"github.com/mythologyli/zju-connect/internal/shtech/sysproxy"
+	"github.com/mythologyli/zju-connect/internal/shtech/ui"
 )
 
 type State string
@@ -245,6 +246,8 @@ type sessionHandle struct {
 
 func (e *Engine) acquireCASCallback(ctx context.Context, traceID string) (string, error) {
 	e.setState(StateAuth, traceID, "authenticating via ShanghaiTech CAS")
+	th := ui.Stdout()
+	eth := ui.Stderr()
 	isTTY := term.IsTerminal(int(os.Stdin.Fd()))
 	var interactiveReader *bufio.Reader
 	getReader := func() *bufio.Reader {
@@ -255,13 +258,13 @@ func (e *Engine) acquireCASCallback(ctx context.Context, traceID string) (string
 	}
 	promptCreds := func() (cred.Credentials, error) {
 		r := getReader()
-		fmt.Print("上科大学号：")
+		fmt.Print(th.Accent("› ") + th.Key("上科大学号："))
 		username, readErr := r.ReadString('\n')
 		if readErr != nil {
 			return cred.Credentials{}, fmt.Errorf("AUTH_NO_CREDENTIALS: 读取学号失败：%w", readErr)
 		}
 		username = strings.TrimSpace(username)
-		fmt.Print("上科大密码（输入不回显）：")
+		fmt.Print(th.Accent("› ") + th.Key("上科大密码（输入不回显）："))
 		pwBytes, readErr := term.ReadPassword(int(os.Stdin.Fd()))
 		fmt.Println()
 		if readErr != nil {
@@ -293,7 +296,7 @@ func (e *Engine) acquireCASCallback(ctx context.Context, traceID string) (string
 			// Only persist interactive credentials after CAS verifies them, so a typo
 			// is never replayed into the 3-strike captcha lockout on subsequent runs.
 			if creds.Source == "interactive" && interactiveReader != nil {
-				fmt.Print("登录验证成功，是否安全保存至系统凭据库以便后续自动登录？[Y/n]：")
+				fmt.Print(th.OK("✓ 登录验证成功") + "，是否安全保存至系统凭据库以便后续自动登录？[Y/n]：")
 				answer, _ := getReader().ReadString('\n')
 				answer = strings.ToLower(strings.TrimSpace(answer))
 				if answer == "" || answer == "y" || answer == "yes" {
@@ -316,11 +319,11 @@ func (e *Engine) acquireCASCallback(ctx context.Context, traceID string) (string
 		if errors.Is(loginErr, cas.ErrAuthFailed) {
 			if attempt+1 < maxInteractiveAttempts && isTTY {
 				if creds.Source == "interactive" {
-					fmt.Fprintf(os.Stderr, "\n[ERR] 认证失败（凭据未保存）：%s\n", obs.Redact(loginErr.Error()))
-					fmt.Print("是否重新输入学号与密码再试一次？（提示：连续失败 3 次会触发验证码）[y/N]：")
+					fmt.Fprintf(os.Stderr, "\n%s %s\n", eth.LevelTag("ERR"), eth.Err("认证失败（凭据未保存）："+obs.Redact(loginErr.Error())))
+					fmt.Print(th.Warn("是否重新输入学号与密码再试一次？（提示：连续失败 3 次会触发验证码）[y/N]："))
 				} else {
-					fmt.Fprintf(os.Stderr, "\n[ERR] 已保存凭据（%s）认证失败：%s\n", creds.Source, obs.Redact(loginErr.Error()))
-					fmt.Print("是否清除已保存的错误凭据并立即重新输入？[y/N]：")
+					fmt.Fprintf(os.Stderr, "\n%s %s\n", eth.LevelTag("ERR"), eth.Err(fmt.Sprintf("已保存凭据（%s）认证失败：%s", creds.Source, obs.Redact(loginErr.Error()))))
+					fmt.Print(th.Warn("是否清除已保存的错误凭据并立即重新输入？[y/N]："))
 				}
 				ans, _ := getReader().ReadString('\n')
 				ans = strings.ToLower(strings.TrimSpace(ans))

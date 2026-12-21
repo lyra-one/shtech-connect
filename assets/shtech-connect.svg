@@ -1,0 +1,89 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="shtech-connect icon inspired by ShanghaiTech University emblem">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#B82339"/>
+      <stop offset="52%" stop-color="#96182C"/>
+      <stop offset="100%" stop-color="#5E0E1B"/>
+    </linearGradient>
+    <radialGradient id="glowGrad" cx="50%" cy="32%" r="60%">
+      <stop offset="0%" stop-color="#D94A5E" stop-opacity="0.45"/>
+      <stop offset="100%" stop-color="#5E0E1B" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="goldGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#F6E3B6"/>
+      <stop offset="50%" stop-color="#DFBE7B"/>
+      <stop offset="100%" stop-color="#BA934B"/>
+    </linearGradient>
+    <linearGradient id="medallionGrad" x1="50%" y1="0%" x2="50%" y2="100%">
+      <stop offset="0%" stop-color="#8A1427"/>
+      <stop offset="100%" stop-color="#520B17"/>
+    </linearGradient>
+    <linearGradient id="shineGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+    <path id="topArc" d="M 110 256 A 146 146 0 1 1 402 256"/>
+    <path id="bottomArc" d="M 92 256 A 164 164 0 0 0 420 256"/>
+  </defs>
+
+  <!-- App Icon Rounded Square -->
+  <rect x="20" y="20" width="472" height="472" rx="108" fill="url(#bgGrad)"/>
+  <rect x="20" y="20" width="472" height="472" rx="108" fill="url(#glowGrad)"/>
+  <path d="M 128 24 H 384 Q 488 24 488 128 V 225 Q 256 268 24 225 V 128 Q 24 24 128 24 Z" fill="url(#shineGrad)"/>
+  <rect x="26" y="26" width="460" height="460" rx="102" fill="none" stroke="url(#goldGrad)" stroke-width="5" stroke-opacity="0.72"/>
+
+  <!-- Outer Emblem Rings -->
+  <circle cx="256" cy="256" r="188" fill="#5D0D1A" fill-opacity="0.48" stroke="url(#goldGrad)" stroke-width="6"/>
+  <circle cx="256" cy="256" r="176" fill="none" stroke="#FFFFFF" stroke-width="2" stroke-opacity="0.35"/>
+
+  <!-- Emblem Ring Text -->
+  <text fill="url(#goldGrad)" font-family="Helvetica Neue, Arial, sans-serif" font-size="27" font-weight="700" letter-spacing="6.5">
+    <textPath href="#topArc" startOffset="50%" text-anchor="middle">SHANGHAITECH</textPath>
+  </text>
+  <text fill="#FFFFFF" fill-opacity="0.94" font-family="Helvetica Neue, Arial, sans-serif" font-size="24" font-weight="600" letter-spacing="8">
+    <textPath href="#bottomArc" startOffset="50%" text-anchor="middle">· CONNECT ·</textPath>
+  </text>
+
+  <!-- Inner Medallion -->
+  <circle cx="256" cy="256" r="126" fill="url(#medallionGrad)" stroke="url(#goldGrad)" stroke-width="3.5"/>
+  <circle cx="256" cy="256" r="115" fill="none" stroke="#FFFFFF" stroke-width="1.5" stroke-opacity="0.28"/>
+
+  <!-- Ring / Tunnel Orbital Arcs -->
+  <ellipse cx="256" cy="278" rx="90" ry="26" fill="none" stroke="url(#goldGrad)" stroke-width="3.2" stroke-opacity="0.82" stroke-dasharray="14 7" transform="rotate(-12 256 278)"/>
+  <ellipse cx="256" cy="278" rx="90" ry="26" fill="none" stroke="#FFFFFF" stroke-width="2.2" stroke-opacity="0.62" transform="rotate(12 256 278)"/>
+
+  <!-- Disciplinary Accents (Left: Crystal / Physical Science, Right: Waveform / Info Science) -->
+  <polygon points="186,204 198,211 198,225 186,232 174,225 174,211" fill="none" stroke="#F6E3B6" stroke-width="2.8" stroke-linejoin="round" stroke-opacity="0.92"/>
+  <circle cx="186" cy="218" r="2.8" fill="#F6E3B6"/>
+
+  <path d="M 308 219 H 316 L 322 206 L 329 231 L 336 212 L 342 219 H 349" fill="none" stroke="#F6E3B6" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" stroke-opacity="0.92"/>
+
+  <!-- Top Circular Plasmid / Life Science Ring -->
+  <circle cx="256" cy="186" r="22" fill="none" stroke="#FFFFFF" stroke-width="2.2" stroke-opacity="0.48"/>
+  <circle cx="238" cy="172" r="3.2" fill="#F6E3B6"/>
+  <circle cx="274" cy="172" r="3.2" fill="#F6E3B6"/>
+
+  <!-- South Gate Symmetrical Wings -->
+  <path d="M 164 318 Q 214 274 256 274 Q 298 274 348 318 Q 298 304 256 304 Q 214 304 164 318 Z" fill="#FFFFFF" fill-opacity="0.95"/>
+  <path d="M 192 334 Q 224 315 256 315 Q 288 315 320 334 Q 288 328 256 328 Q 224 328 192 334 Z" fill="url(#goldGrad)"/>
+
+  <!-- Iconic Central Tower Silhouette -->
+  <path d="M 244 298 L 250 190 Q 256 173 262 190 L 268 298 Z" fill="#FFFFFF"/>
+  <path d="M 253 298 L 256 192 L 259 298 Z" fill="#96182C" fill-opacity="0.34"/>
+
+  <!-- Tower Apex Beacon / Signal Node -->
+  <circle cx="256" cy="164" r="5.5" fill="url(#goldGrad)"/>
+  <circle cx="256" cy="164" r="10.5" fill="none" stroke="#F6E3B6" stroke-width="1.8" stroke-opacity="0.58"/>
+
+  <!-- VPN Orbital Connector Nodes -->
+  <circle cx="169" cy="296" r="4.5" fill="#F6E3B6"/>
+  <circle cx="343" cy="260" r="4.5" fill="#FFFFFF"/>
+
+  <!-- Crisp Gold Foundation Bar (solid stroke avoids zero-height gradient bbox) -->
+  <line x1="212" y1="346" x2="300" y2="346" stroke="#DFBE7B" stroke-width="3" stroke-linecap="round" stroke-opacity="0.9"/>
+  <circle cx="256" cy="346" r="4" fill="#FFFFFF"/>
+
+  <!-- Subtle Side Dots Separating Text Arcs -->
+  <circle cx="94" cy="256" r="5" fill="url(#goldGrad)"/>
+  <circle cx="418" cy="256" r="5" fill="url(#goldGrad)"/>
+</svg>

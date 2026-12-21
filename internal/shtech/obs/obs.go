@@ -15,6 +15,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/mythologyli/zju-connect/internal/shtech/ui"
 )
 
 const (
@@ -138,6 +140,7 @@ type Logger struct {
 	mu      sync.Mutex
 	file    *rotatingWriter
 	console io.Writer
+	theme   ui.Theme
 	minLvl  slog.Level
 	debug   bool
 	slog    *slog.Logger
@@ -158,6 +161,7 @@ func New(logPath string, console io.Writer, debug bool) (*Logger, error) {
 	l := &Logger{
 		file:    rw,
 		console: console,
+		theme:   ui.ForWriter(console),
 		minLvl:  minLvl,
 		debug:   debug,
 	}
@@ -357,25 +361,32 @@ func (h *dualHandler) Handle(_ context.Context, r slog.Record) error {
 
 	h.logger.mu.Lock()
 	defer h.logger.mu.Unlock()
-	tsShort := r.Time.Format("15:04:05")
+	th := h.logger.theme
+	tsShort := th.Dim(r.Time.Format("15:04:05"))
 	compPart := ""
 	if ev.Component != "" {
-		compPart = fmt.Sprintf("[%s] ", ev.Component)
+		compPart = th.Component(ev.Component) + " "
 	}
 	extra := ""
 	if ev.Event != "" && ev.Event != "upstream" {
-		extra += fmt.Sprintf(" (%s)", ev.Event)
+		extra += th.Dim(fmt.Sprintf(" (%s)", ev.Event))
 	}
 	if ev.Err != "" {
-		extra += fmt.Sprintf(" err=%q", ev.Err)
+		extra += " " + th.Err(fmt.Sprintf("err=%q", ev.Err))
 	}
 	if ev.DurationMS != nil {
-		extra += fmt.Sprintf(" dur=%dms", *ev.DurationMS)
+		extra += th.Dim(fmt.Sprintf(" dur=%dms", *ev.DurationMS))
 	}
 	if ev.TraceID != "" {
-		extra += fmt.Sprintf(" trace=%s", ev.TraceID)
+		extra += th.Dim(fmt.Sprintf(" trace=%s", ev.TraceID))
 	}
-	_, _ = fmt.Fprintf(h.logger.console, "%s [%s] %s%s%s\n", tsShort, ev.Level, compPart, ev.Msg, extra)
+	msg := ev.Msg
+	if ev.Level == "ERR" {
+		msg = th.Err(ev.Msg)
+	} else if ev.Level == "WARN" {
+		msg = th.Warn(ev.Msg)
+	}
+	_, _ = fmt.Fprintf(h.logger.console, "%s %s %s%s%s\n", tsShort, th.LevelTag(ev.Level), compPart, msg, extra)
 	return nil
 }
 

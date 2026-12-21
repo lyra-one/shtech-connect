@@ -1,6 +1,12 @@
+<p align="center">
+  <img src="assets/shtech-connect.svg" alt="shtech-connect icon" width="112" height="112">
+</p>
+
 # shtech-connect
 
 上海科技大学 aTrust VPN 单文件跨平台命令行客户端，基于 [`Mythologyli/zju-connect v1.3.1`](https://github.com/Mythologyli/zju-connect) 构建（[AGPL-3.0](LICENSE)）。
+
+> 图标 [`assets/shtech-connect.svg`](assets/shtech-connect.svg) 为借鉴上科大视觉风格绘制的原创矢量图标；本项目为非官方开源工具，与上海科技大学无隶属关系。
 
 将上科大默认配置、CAS 无回调交互登录、系统凭据存储、健康探测自愈、系统代理管理与结构化日志集成到单一 `CGO_ENABLED=0` 可执行文件中，无外部脚本或运行时依赖。
 
@@ -158,6 +164,8 @@ shtech-connect clash snippet --os windows
 | --- | --- |
 | `SHTECH_USERNAME` / `SHTECH_PASSWORD` | 覆盖系统凭据库提供 CAS 登录凭据（适合 Linux 或自动化环境） |
 | `SHTECH_CONNECT_STATE_DIR` | 覆盖默认状态与日志目录 |
+| `NO_COLOR` / `FORCE_COLOR` | 禁用或强制启用终端配色主题（默认在交互终端启用，Windows 10+ 自动开启 VT；`events.jsonl` 始终为纯 JSON） |
+| `SHTECH_NO_PAUSE` | 出错退出时不保留 Windows 独立控制台窗口（等效于 `--no-pause`） |
 
 **可选 `config.json` 字段**
 

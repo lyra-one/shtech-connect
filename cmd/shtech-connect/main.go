@@ -30,6 +30,7 @@ import (
 	"github.com/mythologyli/zju-connect/internal/shtech/probe"
 	"github.com/mythologyli/zju-connect/internal/shtech/runtime"
 	"github.com/mythologyli/zju-connect/internal/shtech/sysproxy"
+	"github.com/mythologyli/zju-connect/internal/shtech/ui"
 )
 
 var (
@@ -73,15 +74,36 @@ func waitExitIfStandalone(exitCode int, logPath string) {
 func formatStartErrorHint(errMsg string) string {
 	switch {
 	case strings.Contains(errMsg, "CAPTCHA_REQUIRED"):
-		return "处理建议：账号已触发图形验证码。请先在浏览器打开上方 https://ids.shanghaitech.edu.cn/... 链接完成一次正常登录，再重新运行 shtech-connect（请勿短时间连续重试）。"
+		return strings.Join([]string{
+			"处理步骤：",
+			"  1. 先在浏览器打开上方 https://ids.shanghaitech.edu.cn/... 链接并完成一次图形验证码登录。",
+			"  2. 确认账号密码无误后，再重新运行 shtech-connect（请勿短时间连续重试）。",
+		}, "\n")
 	case strings.Contains(errMsg, "CAS_AUTH_FAILED"):
-		return "处理建议：学号或密码被统一身份认证拒绝。如已保存旧凭据，请先运行 'shtech-connect logout'，在浏览器确认密码无误后再运行 'shtech-connect login'。"
+		return strings.Join([]string{
+			"处理步骤：",
+			"  1. 先在浏览器打开 https://ids.shanghaitech.edu.cn 确认学号与密码正确且未锁定。",
+			"  2. 如曾保存旧凭据，运行 shtech-connect logout 清除后再运行 shtech-connect login。",
+			"  3. 重新启动 shtech-connect start --proxy auto。",
+		}, "\n")
 	case strings.Contains(errMsg, "AUTH_NO_CREDENTIALS"):
-		return "处理建议：请先运行 'shtech-connect login' 保存学号与密码，或直接双击/在终端交互运行 'shtech-connect start'。"
+		return strings.Join([]string{
+			"处理步骤：",
+			"  1. 运行 shtech-connect login 保存学号与密码，或在终端交互运行 shtech-connect start。",
+			"  2. 自动化/Linux 环境也可设置环境变量 SHTECH_USERNAME / SHTECH_PASSWORD。",
+		}, "\n")
 	case strings.Contains(errMsg, "already running"):
-		return "处理建议：已有实例在运行。可运行 'shtech-connect status' 查看状态，或 'shtech-connect stop' 停止后重试。"
+		return strings.Join([]string{
+			"处理步骤：",
+			"  1. 运行 shtech-connect status 查看当前运行实例。",
+			"  2. 如需重启，先运行 shtech-connect stop 再启动。",
+		}, "\n")
 	default:
-		return "处理建议：运行 'shtech-connect doctor' 检查网络与配置，或用 'shtech-connect logs --level warn --tail 50' 查看详情。"
+		return strings.Join([]string{
+			"处理步骤：",
+			"  1. 运行 shtech-connect doctor 逐项检查网关、DNS、凭据与 Clash 规则。",
+			"  2. 运行 shtech-connect logs --level warn --tail 50 查看详细错误记录。",
+		}, "\n")
 	}
 }
 
@@ -120,7 +142,8 @@ func runWithLogPath(args []string) (int, string) {
 	case "export-clash-rules":
 		return cmdExportClashRules(args), ""
 	case "version", "-v", "--version":
-		fmt.Printf("shtech-connect %s (提交=%s 构建=%s)\n", version, commit, buildDate)
+		th := ui.Stdout()
+		fmt.Printf("%s %s %s\n", th.Brand("shtech-connect"), th.Accent(version), th.Dim(fmt.Sprintf("(提交=%s 构建=%s)", commit, buildDate)))
 		return 0, ""
 	case "help", "-h", "--help":
 		printUsage()
@@ -133,35 +156,33 @@ func runWithLogPath(args []string) (int, string) {
 }
 
 func printUsage() {
-	fmt.Println(`shtech-connect - 上海科技大学 aTrust 单文件 CLI（基于 zju-connect v1.3.1）
+	th := ui.Stdout()
+	fmt.Print(th.Banner(version, "上海科技大学 aTrust 单文件 CLI（基于 zju-connect v1.3.1）"))
+	fmt.Println(th.Key("首次使用步骤："))
+	fmt.Printf("  %s %s  — 加密保存学号与密码（Windows DPAPI / macOS Keychain）\n", th.Accent("1."), th.Cmd("shtech-connect login"))
+	fmt.Printf("  %s %s  — 启动并按环境自动管理代理（双击 exe 默认执行此命令）\n", th.Accent("2."), th.Cmd("shtech-connect start --proxy auto"))
+	fmt.Printf("  %s %s  — 查看隧道、节点、代理与 Clash 状态\n", th.Accent("3."), th.Cmd("shtech-connect status"))
+	fmt.Printf("  %s %s  — 优雅停止并自动恢复先前系统代理\n\n", th.Accent("4."), th.Cmd("shtech-connect stop"))
 
-用法：
-  shtech-connect [start] [--proxy auto|global|off] [--debug] [--state-dir DIR]
-      启动 VPN、自愈守护并按策略管理代理（默认：start --proxy auto）
-  shtech-connect status [--json] [--state-dir DIR]
-      实测 HTTP/SOCKS5 隧道，查看进程、节点、虚拟 IP、代理与 Clash 状态
-  shtech-connect stop [--state-dir DIR]
-      优雅停止后台实例，并自动恢复先前的系统代理设置
-  shtech-connect doctor [--state-dir DIR]
-      一键体检网关、DNS、CAS 登录页、Clash 规则、凭据与日志
-  shtech-connect logs [--level warn] [--component node] [--since 1h] [--tail 50] [--json] [--path]
-      查询结构化日志（events.jsonl），或仅打印日志文件路径
-  shtech-connect login [--state-dir DIR]
-      将上科大学号与密码加密保存到系统凭据库（macOS Keychain / Windows DPAPI）
-  shtech-connect logout [--state-dir DIR]
-      清除系统凭据库中保存的账号密码
-  shtech-connect trust status|bind|unbind [--state-dir DIR]
-      查看授信设备状态，或绑定/解绑当前设备（减少后续重登时的短信验证）
-  shtech-connect autostart on|off|status [--proxy auto|global|off]
-      管理开机登录自启（免管理员权限）
-  shtech-connect clash status|snippet|apply [--os darwin|windows|linux] [--dry-run]
-      检测 Clash 规则、输出最小 Script.js 片段，或安全备份后写入/补丁 Script.js
-  shtech-connect export-clash-rules [--output FILE] [--state-dir DIR]
-      导出服务端下发的域名清单为 Clash rule-provider YAML
-  shtech-connect version
-      显示版本与构建信息
-  shtech-connect help
-      显示本帮助信息`)
+	fmt.Println(th.Key("命令参考："))
+	cmds := [][2]string{
+		{"[start] [--proxy auto|global|off] [--debug] [--no-pause] [--state-dir DIR]", "启动 VPN、自愈守护并按策略管理代理"},
+		{"status [--json] [--state-dir DIR]", "实测 HTTP/SOCKS5 隧道，查看进程、节点、虚拟 IP 与 Clash 状态"},
+		{"stop [--state-dir DIR]", "优雅停止后台实例，并自动恢复先前的系统代理设置"},
+		{"doctor [--state-dir DIR]", "一键体检网关、DNS、CAS 登录页、Clash 规则、凭据与日志"},
+		{"logs [--level warn] [--component node] [--since 1h] [--tail 50] [--json] [--path]", "查询结构化日志（events.jsonl），或仅打印日志文件路径"},
+		{"login [--state-dir DIR]", "加密保存上科大学号与密码至系统凭据库"},
+		{"logout [--state-dir DIR]", "清除系统凭据库中保存的账号密码"},
+		{"trust status|bind|unbind [--state-dir DIR]", "查看授信设备状态，或绑定/解绑当前设备（减少短信验证）"},
+		{"autostart on|off|status [--proxy auto|global|off]", "管理开机登录自启（免管理员权限）"},
+		{"clash status|snippet|apply [--os darwin|windows|linux] [--dry-run]", "检测 Clash 规则、输出或安全写入 Script.js"},
+		{"export-clash-rules [--output FILE] [--state-dir DIR]", "导出服务端域名清单为 Clash rule-provider YAML"},
+		{"version", "显示版本与构建信息"},
+		{"help", "显示本帮助信息"},
+	}
+	for _, c := range cmds {
+		fmt.Printf("  %s %s\n      %s\n", th.Brand("shtech-connect"), th.Cmd(c[0]), th.Dim(c[1]))
+	}
 }
 
 func cmdStart(args []string) int {
@@ -211,7 +232,10 @@ func cmdStartWithLogPath(args []string) (int, string) {
 		return 1, logPath
 	}
 	defer logger.Close()
-	fmt.Printf("shtech-connect %s | 日志文件：%s（查询：shtech-connect logs --level warn）\n", version, logPath)
+	th := ui.Stdout()
+	eth := ui.Stderr()
+	fmt.Print(th.Banner(version, "上海科技大学 aTrust 单文件 CLI"))
+	fmt.Print(th.StartGuide(cfg.HTTPBind, cfg.SocksBind, string(cfg.ProxyMode), logPath))
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -219,9 +243,9 @@ func cmdStartWithLogPath(args []string) (int, string) {
 	eng := engine.New(cfg, logger, version)
 	if err := eng.Run(ctx); err != nil {
 		redacted := obs.Redact(err.Error())
-		fmt.Fprintf(os.Stderr, "\n[ERR] 启动失败：%s\n", redacted)
-		fmt.Fprintf(os.Stderr, "%s\n", formatStartErrorHint(redacted))
-		fmt.Fprintf(os.Stderr, "可追溯日志：%s\n", logPath)
+		fmt.Fprintf(os.Stderr, "\n%s %s\n", eth.LevelTag("ERR"), eth.Err("启动失败："+redacted))
+		fmt.Fprintf(os.Stderr, "%s\n", eth.Accent(formatStartErrorHint(redacted)))
+		fmt.Fprintf(os.Stderr, "%s %s\n", eth.Key("可追溯日志："), eth.Path(logPath))
 		if !*noPause {
 			waitExitIfStandalone(1, logPath)
 		}
@@ -272,49 +296,55 @@ func cmdStatus(args []string) int {
 		return 1
 	}
 
+	th := ui.Stdout()
 	okText := "异常"
 	if res.OK {
 		okText = "正常"
 	}
-	fmt.Printf("隧道总览      ：%s（%s）\n", res.Code, okText)
-	fmt.Printf("  HTTP   %-16s %s（%dms）\n", cfg.HTTPBind, res.HTTP.Code, res.HTTP.LatencyMS)
-	fmt.Printf("  SOCKS5 %-16s %s（%dms）\n", cfg.SocksBind, res.SOCKS5.Code, res.SOCKS5.LatencyMS)
+	fmt.Print(th.Banner(version, "隧道与运行状态"))
+	fmt.Printf("隧道总览      ：%s（%s）\n", th.StateText(string(res.Code)), th.StateText(okText))
+	fmt.Printf("  HTTP   %s %s%s\n", th.URL(fmt.Sprintf("%-16s", cfg.HTTPBind)), th.StateText(string(res.HTTP.Code)), th.Dim(fmt.Sprintf("（%dms）", res.HTTP.LatencyMS)))
+	fmt.Printf("  SOCKS5 %s %s%s\n", th.URL(fmt.Sprintf("%-16s", cfg.SocksBind)), th.StateText(string(res.SOCKS5.Code)), th.Dim(fmt.Sprintf("（%dms）", res.SOCKS5.LatencyMS)))
 	if liveInfo != nil {
-		fmt.Printf("运行实例      ：PID=%d 状态=%s 版本=%s\n", liveInfo.PID, liveInfo.State, liveInfo.Version)
-		fmt.Printf("  程序路径    ：%s\n", liveInfo.Executable)
-		fmt.Printf("  代理模式    ：%s | 虚拟 IP：%s\n", liveInfo.ProxyMode, liveInfo.VirtualIP)
+		fmt.Printf("运行实例      ：PID=%s 状态=%s 版本=%s\n", th.Bold(fmt.Sprint(liveInfo.PID)), th.StateText(liveInfo.State), th.Accent(liveInfo.Version))
+		fmt.Printf("  程序路径    ：%s\n", th.Path(liveInfo.Executable))
+		fmt.Printf("  代理模式    ：%s | 虚拟 IP：%s\n", th.Bold(string(liveInfo.ProxyMode)), th.Info(liveInfo.VirtualIP))
 		if liveInfo.Nodes != nil {
 			major := liveInfo.Nodes.BestNodes[liveInfo.Nodes.MajorGroup]
 			if major != "" {
-				fmt.Printf("  主节点      ：%s（探测时间=%s）\n", major, liveInfo.Nodes.LastProbeAt.Format("15:04:05"))
+				fmt.Printf("  主节点      ：%s%s\n", th.URL(major), th.Dim("（探测时间="+liveInfo.Nodes.LastProbeAt.Format("15:04:05")+"）"))
 			} else if len(liveInfo.Nodes.BestNodes) > 0 {
 				var pairs []string
 				for g, n := range liveInfo.Nodes.BestNodes {
 					pairs = append(pairs, g+"="+n)
 				}
-				fmt.Printf("  当前节点    ：%s（探测时间=%s）\n", strings.Join(pairs, ", "), liveInfo.Nodes.LastProbeAt.Format("15:04:05"))
+				fmt.Printf("  当前节点    ：%s%s\n", th.URL(strings.Join(pairs, ", ")), th.Dim("（探测时间="+liveInfo.Nodes.LastProbeAt.Format("15:04:05")+"）"))
 			} else {
-				fmt.Printf("  当前节点    ：无（探测时间=%s）\n", liveInfo.Nodes.LastProbeAt.Format("15:04:05"))
+				fmt.Printf("  当前节点    ：%s%s\n", th.Warn("无"), th.Dim("（探测时间="+liveInfo.Nodes.LastProbeAt.Format("15:04:05")+"）"))
 			}
 			for g, kept := range liveInfo.Nodes.Retained {
 				if kept {
-					fmt.Printf("  [WARN] 节点组 %s 探测失败，正在保留上次可用节点\n", g)
+					fmt.Printf("  %s %s\n", th.LevelTag("WARN"), th.Warn(fmt.Sprintf("节点组 %s 探测失败，正在保留上次可用节点", g)))
 				}
 			}
 		}
 		if liveInfo.LastError != "" {
-			fmt.Printf("  最近异常    ：%s（%s）\n", liveInfo.LastError, liveInfo.LastErrorAt.Format(time.RFC3339))
+			fmt.Printf("  最近异常    ：%s%s\n", th.Err(liveInfo.LastError), th.Dim("（"+liveInfo.LastErrorAt.Format(time.RFC3339)+"）"))
 		}
 	} else {
-		fmt.Println("运行实例      ：未运行（未找到有效 runtime.json）")
+		fmt.Printf("运行实例      ：%s\n", th.Dim("未运行（未找到有效 runtime.json）"))
 	}
 	proxyEnabled := "否"
 	if sp.Enabled {
 		proxyEnabled = "是"
 	}
-	fmt.Printf("系统代理      ：已启用=%s 地址=%q\n", proxyEnabled, sp.Server)
-	fmt.Printf("Clash 状态    ：%s\n", cs.Summary)
-	fmt.Printf("日志路径      ：%s\n", cfg.EventsLogFile())
+	fmt.Printf("系统代理      ：已启用=%s 地址=%s\n", th.Bold(proxyEnabled), th.URL(fmt.Sprintf("%q", sp.Server)))
+	clashLine := cs.Summary
+	if cs.Running && (!cs.HasProcessDir || !cs.HasAuthCIDR || !cs.HasVPNRule || !cs.HasIDSRule) {
+		clashLine = th.Warn(cs.Summary)
+	}
+	fmt.Printf("Clash 状态    ：%s\n", clashLine)
+	fmt.Printf("日志路径      ：%s\n", th.Path(cfg.EventsLogFile()))
 	if res.OK {
 		return 0
 	}
@@ -359,10 +389,17 @@ func cmdDoctor(args []string) int {
 		fmt.Fprintf(os.Stderr, "[FAIL] 配置：%v\n", err)
 		return 1
 	}
-	failures := 0
+	th := ui.Stdout()
+	fmt.Print(th.Banner(version, "环境与连通性体检"))
+	passes, warnings, failures := 0, 0, 0
 	report := func(status, name, detail string) {
-		fmt.Printf("[%-4s] %-14s %s\n", status, name, detail)
-		if status == "FAIL" {
+		fmt.Printf("%s %s %s\n", th.LevelTag(status), th.Key(fmt.Sprintf("%-14s", name)), detail)
+		switch status {
+		case "PASS":
+			passes++
+		case "WARN":
+			warnings++
+		case "FAIL":
 			failures++
 		}
 	}
@@ -417,10 +454,15 @@ func cmdDoctor(args []string) int {
 		report("WARN", "隧道探测", fmt.Sprintf("%s（HTTP=%s，SOCKS5=%s）", res.Code, res.HTTP.Message, res.SOCKS5.Message))
 	}
 	if _, err := os.Stat(cfg.EventsLogFile()); err == nil {
-		report("PASS", "日志文件", cfg.EventsLogFile())
+		report("PASS", "日志文件", th.Path(cfg.EventsLogFile()))
 	} else {
-		report("WARN", "日志文件", "暂无日志（"+cfg.EventsLogFile()+"）")
+		report("WARN", "日志文件", "暂无日志（"+th.Path(cfg.EventsLogFile())+"）")
 	}
+	fmt.Println(th.Rule())
+	fmt.Printf("体检汇总：%s  %s  %s\n",
+		th.OK(fmt.Sprintf("%d 通过", passes)),
+		th.Warn(fmt.Sprintf("%d 警告", warnings)),
+		th.Err(fmt.Sprintf("%d 失败", failures)))
 	if failures > 0 {
 		return 1
 	}
@@ -467,6 +509,7 @@ func cmdLogs(args []string) int {
 		fmt.Fprintf(os.Stderr, "[ERR] 读取日志失败：%v\n", err)
 		return 1
 	}
+	th := ui.Stdout()
 	for _, ev := range events {
 		if *asJSON {
 			b, _ := json.Marshal(ev)
@@ -475,15 +518,21 @@ func cmdLogs(args []string) int {
 		}
 		extra := ""
 		if ev.Err != "" {
-			extra += fmt.Sprintf(" 错误=%q", ev.Err)
+			extra += " " + th.Err(fmt.Sprintf("错误=%q", ev.Err))
 		}
 		if ev.DurationMS != nil {
-			extra += fmt.Sprintf(" 耗时=%dms", *ev.DurationMS)
+			extra += th.Dim(fmt.Sprintf(" 耗时=%dms", *ev.DurationMS))
 		}
 		if ev.TraceID != "" {
-			extra += fmt.Sprintf(" trace=%s", ev.TraceID)
+			extra += th.Dim(fmt.Sprintf(" trace=%s", ev.TraceID))
 		}
-		fmt.Printf("%s [%s] [%s] %s%s\n", ev.TS, ev.Level, ev.Component, ev.Msg, extra)
+		msg := ev.Msg
+		if ev.Level == "ERR" {
+			msg = th.Err(ev.Msg)
+		} else if ev.Level == "WARN" {
+			msg = th.Warn(ev.Msg)
+		}
+		fmt.Printf("%s %s %s %s%s\n", th.Dim(ev.TS), th.LevelTag(ev.Level), th.Component(ev.Component), msg, extra)
 	}
 	return 0
 }
@@ -518,7 +567,8 @@ func cmdLogin(args []string) int {
 		fmt.Fprintf(os.Stderr, "[ERR] 保存凭据失败：%v\n", err)
 		return 1
 	}
-	fmt.Printf("凭据已安全保存至：%s\n", location)
+	fmt.Printf("%s 凭据已安全保存至：%s\n", ui.Stdout().LevelTag("OK"), ui.Stdout().Path(location))
+	fmt.Printf("下一步：运行 %s 启动连接。\n", ui.Stdout().Cmd("shtech-connect start --proxy auto"))
 	return 0
 }
 
@@ -581,29 +631,31 @@ func cmdTrust(args []string) int {
 			fmt.Fprintf(os.Stderr, "[ERR] 查询授信设备状态失败：%v\n", obs.Redact(err.Error()))
 			return 1
 		}
-		trustedText := "否"
+		th := ui.Stdout()
+		trustedText := th.Warn("否")
 		if res.IsTrusted() {
-			trustedText = "是"
+			trustedText = th.OK("是")
 		}
-		selfBindText := "否"
+		selfBindText := th.Warn("否")
 		if res.TrustDeviceConfig.Enable && res.TrustDeviceConfig.EnableSelfBind == 1 {
-			selfBindText = "是"
+			selfBindText = th.OK("是")
 		}
+		fmt.Print(th.Banner(version, "授信设备状态"))
 		fmt.Printf("本机已授信    ：%s\n", trustedText)
 		fmt.Printf("允许自助绑定  ：%s\n", selfBindText)
-		fmt.Printf("授信设备数    ：%d / %d（PC 上限 %d，移动端上限 %d）\n",
-			res.CurrentTrustDeviceCount, res.MaxDeviceCount,
-			res.TrustDeviceConfig.PCLimit, res.TrustDeviceConfig.MobileLimit)
+		fmt.Printf("授信设备数    ：%s / %d%s\n",
+			th.Bold(fmt.Sprint(res.CurrentTrustDeviceCount)), res.MaxDeviceCount,
+			th.Dim(fmt.Sprintf("（PC 上限 %d，移动端上限 %d）", res.TrustDeviceConfig.PCLimit, res.TrustDeviceConfig.MobileLimit)))
 		for i, d := range res.Devices {
 			mark := ""
 			if res.SelfID != "" && d.ID == res.SelfID {
-				mark = " [本机]"
+				mark = " " + th.OK("[本机]")
 			}
-			online := "离线"
+			online := th.Dim("离线")
 			if d.OnlineStatus {
-				online = "在线"
+				online = th.OK("在线")
 			}
-			fmt.Printf("  [%d] %s | %s %s | %s%s\n", i+1, d.DeviceType, d.OS, d.OSVersion, online, mark)
+			fmt.Printf("  %s %s | %s %s | %s%s\n", th.Accent(fmt.Sprintf("[%d]", i+1)), th.Key(d.DeviceType), d.OS, d.OSVersion, online, mark)
 		}
 		return 0
 	case "bind":
