@@ -85,7 +85,7 @@ Usage:
   shtech-connect status [--json] [--state-dir DIR]
   shtech-connect stop [--state-dir DIR]
   shtech-connect doctor [--state-dir DIR]
-  shtech-connect logs [--level warn] [--component node] [--since 1h] [--tail 50] [--json]
+  shtech-connect logs [--level warn] [--component node] [--since 1h] [--tail 50] [--json] [--path]
   shtech-connect login [--state-dir DIR]
   shtech-connect logout [--state-dir DIR]
   shtech-connect autostart on|off|status [--proxy auto|global|off]
@@ -124,6 +124,7 @@ func cmdStart(args []string) int {
 		return 1
 	}
 	defer logger.Close()
+	fmt.Printf("shtech-connect %s | log: %s (query: shtech-connect logs --level warn)\n", version, cfg.EventsLogFile())
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -329,6 +330,7 @@ func cmdLogs(args []string) int {
 	sinceStr := fs.String("since", "", "Time window (e.g. 30m, 2h)")
 	tail := fs.Int("tail", 50, "Show last N matching events")
 	asJSON := fs.Bool("json", false, "Output raw JSON lines")
+	printPath := fs.Bool("path", false, "Print events.jsonl path and exit")
 	stateDir := fs.String("state-dir", "", "Override state directory")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -337,6 +339,10 @@ func cmdLogs(args []string) int {
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[ERR] load config: %v\n", err)
 		return 1
+	}
+	if *printPath {
+		fmt.Println(cfg.EventsLogFile())
+		return 0
 	}
 	var since time.Duration
 	if *sinceStr != "" {
