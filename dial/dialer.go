@@ -1,20 +1,20 @@
+// Modified by shtech-connect on 2026-12-21 (AGPL-3.0); see PATCHES.md.
 package dial
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"net"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/mythologyli/zju-connect/client"
 	"github.com/mythologyli/zju-connect/internal/ipresource"
 	"github.com/mythologyli/zju-connect/log"
 	"github.com/mythologyli/zju-connect/resolve"
 	"github.com/mythologyli/zju-connect/stack"
-)
-
-import (
-	"context"
-	"errors"
 )
 
 // ErrACLDenied is returned by DialIPPort when the caller forced VPN routing
@@ -25,6 +25,11 @@ import (
 // client does and keeps the tunnel alive.
 var ErrACLDenied = errors.New("destination not in sangfor IPResources whitelist (would trigger tunnel SHUTDOWN)")
 
+// ErrGatewayLoopback is returned when an inbound proxy request targets one of
+// the active VPN gateway endpoints (typically caused by a transparent proxy or
+// TUN misconfiguration feeding the client's own outbound traffic back into it).
+var ErrGatewayLoopback = errors.New("destination matches active VPN gateway (loopback protection)")
+
 type Dialer struct {
 	stack                stack.Stack
 	resolver             *resolve.Resolver
@@ -33,6 +38,46 @@ type Dialer struct {
 	alwaysUseVPN         bool
 	dialDirectHTTPProxy  string // format: "ip:port"
 	dialDirectSocksProxy string // WORKING IN PROCESS
+
+	blockedMu    sync.RWMutex
+	blockedAddrs map[string]struct{}
+}
+
+func normalizeAddrKey(addr string) string {
+	host, port, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil {
+		return ""
+	}
+	host = strings.ToLower(strings.TrimSpace(host))
+	if ip := net.ParseIP(host); ip != nil {
+		host = ip.String()
+	}
+	return net.JoinHostPort(host, strings.TrimSpace(port))
+}
+
+// SetBlockedAddrs configures gateway host:port endpoints that must never be
+// dialed back through the proxy or tunnel (prevents recursive TUN/proxy loops).
+func (d *Dialer) SetBlockedAddrs(addrs []string) {
+	blocked := make(map[string]struct{}, len(addrs))
+	for _, addr := range addrs {
+		if key := normalizeAddrKey(addr); key != "" {
+			blocked[key] = struct{}{}
+		}
+	}
+	d.blockedMu.Lock()
+	d.blockedAddrs = blocked
+	d.blockedMu.Unlock()
+}
+
+func (d *Dialer) isBlockedAddr(addr string) bool {
+	key := normalizeAddrKey(addr)
+	if key == "" {
+		return false
+	}
+	d.blockedMu.RLock()
+	_, blocked := d.blockedAddrs[key]
+	d.blockedMu.RUnlock()
+	return blocked
 }
 
 // dialDirectIP need have a `hostAddr` parameter, which will be passed to PROXY. But `hostAddr` maybe empty, ipAddr never be empty.
@@ -69,6 +114,10 @@ func (d *Dialer) dialDirectHost(ctx context.Context, network, hostAddr string) (
 }
 
 func (d *Dialer) DialIPPort(ctx context.Context, network, ipAddr string) (net.Conn, error) {
+	if d.isBlockedAddr(ipAddr) {
+		log.Printf("LOOPBACK: refusing %s/%s — destination matches active VPN gateway (check Clash PROCESS-NAME,shtech-connect,DIRECT / TUN rules)", ipAddr, network)
+		return nil, fmt.Errorf("%w: %s", ErrGatewayLoopback, ipAddr)
+	}
 	hostAddr := ""
 	if _, hostAddrOK := ctx.Value(resolve.ContextKeyResolveHost).(string); hostAddrOK {
 		// hostAddr doesn't have port field at now
@@ -203,6 +252,10 @@ func matchIPResourceForTunnel(index *ipresource.Index, target net.IP, network st
 }
 
 func (d *Dialer) Dial(ctx context.Context, network string, addr string) (net.Conn, error) {
+	if d.isBlockedAddr(addr) {
+		log.Printf("LOOPBACK: refusing %s/%s — destination matches active VPN gateway (check Clash PROCESS-NAME,shtech-connect,DIRECT / TUN rules)", addr, network)
+		return nil, fmt.Errorf("%w: %s", ErrGatewayLoopback, addr)
+	}
 	// If addr is IPv6, use direct connection
 	if strings.Count(addr, ":") > 1 {
 		return d.dialDirectIP(ctx, network, addr, "")

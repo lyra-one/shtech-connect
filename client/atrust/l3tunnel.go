@@ -1,3 +1,4 @@
+// Modified by shtech-connect on 2026-12-21 (AGPL-3.0); see PATCHES.md.
 package atrust
 
 import (
@@ -173,23 +174,30 @@ func (t *L3Tunnel) waitConnectCall(call *l3TunnelConnectCall) (*l3TunnelConn, er
 }
 
 func (t *L3Tunnel) connectConn(nodeGroupID string) (*l3TunnelConn, error) {
-	t.client.BestNodesRWMutex.RLock()
-	addr := t.client.BestNodes[nodeGroupID]
-	if addr == "" {
-		addr = t.client.BestNodes[t.client.MajorNodeGroup]
-	}
-	t.client.BestNodesRWMutex.RUnlock()
-	if addr == "" {
+	candidates := t.client.candidateNodes(nodeGroupID)
+	if len(candidates) == 0 {
 		return nil, fmt.Errorf("no available node for group %s", nodeGroupID)
 	}
-
-	ctx, cancel := context.WithTimeout(t.client.lifecycleCtx, 10*time.Second)
-	defer cancel()
 	conntrackMgr, err := t.getConntrackMgr(nodeGroupID)
 	if err != nil {
 		return nil, err
 	}
-	return t.connect(ctx, addr, conntrackMgr)
+	var lastErr error
+	for _, addr := range candidates {
+		ctx, cancel := context.WithTimeout(t.client.lifecycleCtx, 10*time.Second)
+		conn, err := t.connect(ctx, addr, conntrackMgr)
+		cancel()
+		if err == nil {
+			t.client.markNodeSucceeded(nodeGroupID, addr)
+			return conn, nil
+		}
+		lastErr = err
+		if t.client.lifecycleCtx.Err() != nil {
+			return nil, err
+		}
+		t.client.markNodeFailed(addr)
+	}
+	return nil, lastErr
 }
 
 func (t *L3Tunnel) getConntrackMgr(nodeGroupID string) (*conntrackMgr, error) {

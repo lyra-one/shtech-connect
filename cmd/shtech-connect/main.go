@@ -17,11 +17,13 @@ import (
 
 	"golang.org/x/term"
 
+	atrustclient "github.com/mythologyli/zju-connect/client/atrust"
 	"github.com/mythologyli/zju-connect/internal/shtech/autostart"
 	"github.com/mythologyli/zju-connect/internal/shtech/cas"
 	"github.com/mythologyli/zju-connect/internal/shtech/clash"
 	"github.com/mythologyli/zju-connect/internal/shtech/config"
 	"github.com/mythologyli/zju-connect/internal/shtech/cred"
+	"github.com/mythologyli/zju-connect/internal/shtech/dnsfallback"
 	"github.com/mythologyli/zju-connect/internal/shtech/engine"
 	"github.com/mythologyli/zju-connect/internal/shtech/obs"
 	"github.com/mythologyli/zju-connect/internal/shtech/probe"
@@ -60,6 +62,8 @@ func run(args []string) int {
 		return cmdLogin(args)
 	case "logout":
 		return cmdLogout(args)
+	case "trust":
+		return cmdTrust(args)
 	case "autostart":
 		return cmdAutostart(args)
 	case "clash":
@@ -97,6 +101,8 @@ func printUsage() {
       将上科大学号与密码加密保存到系统凭据库（macOS Keychain / Windows DPAPI）
   shtech-connect logout [--state-dir DIR]
       清除系统凭据库中保存的账号密码
+  shtech-connect trust status|bind|unbind [--state-dir DIR]
+      查看授信设备状态，或绑定/解绑当前设备（减少后续重登时的短信验证）
   shtech-connect autostart on|off|status [--proxy auto|global|off]
       管理开机登录自启（免管理员权限）
   shtech-connect clash status|snippet|apply [--os darwin|windows|linux] [--dry-run]
@@ -468,6 +474,89 @@ func cmdLogout(args []string) int {
 		fmt.Println("未发现保存的登录凭据。")
 	}
 	return 0
+}
+
+func cmdTrust(args []string) int {
+	action := "status"
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		action = args[0]
+		args = args[1:]
+	}
+	fs := flag.NewFlagSet("trust", flag.ContinueOnError)
+	stateDir := fs.String("state-dir", "", "覆盖状态目录路径")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	cfg, err := config.Load(*stateDir)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[ERR] 读取配置失败：%v\n", err)
+		return 1
+	}
+	authData, err := os.ReadFile(cfg.ClientDataFile())
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[ERR] 未找到会话缓存（%s）；请先启动一次 shtech-connect 完成登录。\n", cfg.ClientDataFile())
+		return 1
+	}
+	dnsSrv, err := dnsfallback.Start(cfg.ServerAddress, cfg.GatewayFallbackIP, func(string, string) {})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[ERR] 启动网关 DNS 解析失败：%v\n", err)
+		return 1
+	}
+	defer dnsSrv.Close()
+
+	switch action {
+	case "status":
+		res, err := atrustclient.QueryTrustedDevices(cfg.ServerAddress, cfg.ServerPort, authData, "", true, dnsSrv.Addr(), "")
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "[ERR] 查询授信设备状态失败：%v\n", obs.Redact(err.Error()))
+			return 1
+		}
+		trustedText := "否"
+		if res.IsTrusted() {
+			trustedText = "是"
+		}
+		selfBindText := "否"
+		if res.TrustDeviceConfig.Enable && res.TrustDeviceConfig.EnableSelfBind == 1 {
+			selfBindText = "是"
+		}
+		fmt.Printf("本机已授信    ：%s\n", trustedText)
+		fmt.Printf("允许自助绑定  ：%s\n", selfBindText)
+		fmt.Printf("授信设备数    ：%d / %d（PC 上限 %d，移动端上限 %d）\n",
+			res.CurrentTrustDeviceCount, res.MaxDeviceCount,
+			res.TrustDeviceConfig.PCLimit, res.TrustDeviceConfig.MobileLimit)
+		for i, d := range res.Devices {
+			mark := ""
+			if res.SelfID != "" && d.ID == res.SelfID {
+				mark = " [本机]"
+			}
+			online := "离线"
+			if d.OnlineStatus {
+				online = "在线"
+			}
+			fmt.Printf("  [%d] %s | %s %s | %s%s\n", i+1, d.DeviceType, d.OS, d.OSVersion, online, mark)
+		}
+		return 0
+	case "bind":
+		if err := atrustclient.SetTrusted(cfg.ServerAddress, cfg.ServerPort, authData, true, "", true, dnsSrv.Addr(), ""); err != nil {
+			fmt.Fprintf(os.Stderr, "[ERR] 绑定授信设备失败：%v\n", obs.Redact(err.Error()))
+			if strings.Contains(err.Error(), "73700001") {
+				fmt.Fprintln(os.Stderr, "说明：当前复用会话尚未通过增强认证（短信验证码）。在下次重新登录完成短信验证后，auto_trust 会自动尝试绑定本机。")
+			}
+			return 1
+		}
+		fmt.Println("已完成当前设备的授信绑定（后续重登可减少短信验证）。")
+		return 0
+	case "unbind":
+		if err := atrustclient.SetTrusted(cfg.ServerAddress, cfg.ServerPort, authData, false, "", true, dnsSrv.Addr(), ""); err != nil {
+			fmt.Fprintf(os.Stderr, "[ERR] 解绑授信设备失败：%v\n", obs.Redact(err.Error()))
+			return 1
+		}
+		fmt.Println("已解除当前设备的授信绑定。")
+		return 0
+	default:
+		fmt.Fprintf(os.Stderr, "未知 trust 操作 %q（可选：status / bind / unbind）\n", action)
+		return 2
+	}
 }
 
 func cmdAutostart(args []string) int {

@@ -1,3 +1,4 @@
+// Modified by shtech-connect on 2026-12-21 (AGPL-3.0); see PATCHES.md.
 package resolve
 
 import (

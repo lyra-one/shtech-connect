@@ -15,6 +15,9 @@
   - 终端输出与结构化 JSON Lines 日志（`events.jsonl`，`2 MB × 5` 自动轮转）双路写入，支持 `trace_id` 串联与敏感字段自动脱敏。
   - 双通道（HTTP CONNECT / SOCKS5）定期探测，支持会话失效自动重登与冷却退避。
   - 节点刷新探测全失败时保留上次可用节点并记录 `WARN`，避免误清空可用节点池。
+  - 多网关线路错峰 TLS 竞速建连：首节点慢或失败时快速切换备用网关并冷却故障节点，直接复用胜出的 TLS 连接。
+  - 网关防回环断路器：在代理拨号入口直接拒绝指向活跃 VPN 网关 `IP:port` 的请求（含 IPv6），避免误配 Clash TUN 时陷入递归死循环。
+  - 授信设备绑定：登录后自动尝试绑定当前设备（可通过 `auto_trust: false` 关闭）并在强制重登时保留 `device_id`，减少后续短信验证。
   - 显式标注远端 DNS 上游地址，并在直连回退 DNS 返回 `198.18.0.0/16` Fake-IP 时输出告警。
 
 ## 安装
@@ -130,6 +133,7 @@ shtech-connect clash snippet --os windows
 | `shtech-connect logs [--level warn] [--component node] [--since 1h] [--tail 50] [--json] [--path]` | 过滤查询 `events.jsonl`，或仅输出日志文件路径 |
 | `shtech-connect login [--state-dir DIR]` | 将学号与密码加密保存至系统凭据库 |
 | `shtech-connect logout [--state-dir DIR]` | 删除已保存的系统凭据 |
+| `shtech-connect trust status\|bind\|unbind [--state-dir DIR]` | 查看授信设备状态，或绑定/解绑当前设备（减少后续重登时的短信验证） |
 | `shtech-connect autostart on\|off\|status [--proxy auto\|global\|off]` | 管理当前用户登录自启（macOS LaunchAgent / Windows `HKCU\...\Run`） |
 | `shtech-connect clash status\|snippet\|apply [--os darwin\|windows\|linux] [--dry-run]` | 检查、生成或安全更新 Clash Verge Rev 的 `Script.js` |
 | `shtech-connect export-clash-rules [--output FILE] [--state-dir DIR]` | 将缓存的服务端域名清单导出为 Clash `rule-provider` YAML |
@@ -169,6 +173,7 @@ shtech-connect clash snippet --os windows
   "watch_max_fails": 2,
   "relogin_cooldown_sec": 300,
   "proxy_mode": "auto",
+  "auto_trust": true,
   "debug": false
 }
 ```
@@ -182,7 +187,7 @@ shtech-connect clash snippet --os windows
 
 ## 与上游的差异
 
-本项目尽量保持上游 `Mythologyli/zju-connect v1.3.1` 目录结构不变，仅包含 6 处小型定向补丁，便于后续同步上游更新。详见 [PATCHES.md](PATCHES.md)。
+本项目尽量保持上游 `Mythologyli/zju-connect v1.3.1` 目录结构不变，仅包含 9 处小型定向补丁，便于后续同步上游更新。详见 [PATCHES.md](PATCHES.md)。
 
 ## 开源协议
 

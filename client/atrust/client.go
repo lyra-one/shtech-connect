@@ -1,3 +1,4 @@
+// Modified by shtech-connect on 2026-12-21 (AGPL-3.0); see PATCHES.md.
 package atrust
 
 import (
@@ -44,6 +45,7 @@ type SetupOptions struct {
 	ClientData               []byte
 	ResourceData             []byte
 	BestNodesRefreshInterval time.Duration
+	AutoTrustDevice          bool
 }
 
 type Client struct {
@@ -71,6 +73,9 @@ type Client struct {
 	lastNodeProbeAt     time.Time
 	lastNodeProbeDetail []NodeProbeResult
 	lastNodeRetained    map[string]bool
+
+	nodeCooldownMu sync.Mutex
+	nodeCooldown   map[string]time.Time
 
 	ipMu sync.RWMutex
 	ip   net.IP // Client IP
@@ -248,6 +253,49 @@ func (c *Client) NewL3Conn() (io.ReadWriteCloser, error) {
 	return tunnel.NewL3Conn()
 }
 
+func QueryTrustedDevices(serverAddress string, serverPort int, authData []byte, bindInterface string, autoDetectInterface bool, localDNSServer, debugTLSLogFile string) (res *auth.QueryDeviceResult, err error) {
+	var clientAuthData auth.ClientAuthData
+	if authData != nil {
+		if err := json.Unmarshal(authData, &clientAuthData); err != nil {
+			log.Println("Error parsing client data:", err)
+			return nil, err
+		}
+	}
+	if clientAuthData.DeviceID == "" {
+		return nil, errors.New("device_id missing in client-data.json; please start shtech-connect once first")
+	}
+	var serverHost string
+	if serverPort == 443 {
+		serverHost = serverAddress
+	} else {
+		serverHost = fmt.Sprintf("%s:%d", serverAddress, serverPort)
+	}
+	dialer, err := newUnderlayDialer(bindInterface, autoDetectInterface, localDNSServer)
+	if err != nil {
+		return nil, err
+	}
+	defer dialer.Close()
+	tlsKeyLogWriter, err := keylog.Open(debugTLSLogFile)
+	if err != nil {
+		return nil, fmt.Errorf("open TLS key log: %w", err)
+	}
+	defer func() {
+		if tlsKeyLogWriter != nil {
+			if closeErr := tlsKeyLogWriter.Close(); closeErr != nil {
+				err = errors.Join(err, fmt.Errorf("close TLS key log: %w", closeErr))
+			}
+		}
+	}()
+	sess := auth.NewSession(serverHost, tlsKeyLogWriter, dialer.DialContext)
+	if _, err := sess.Login(nil, auth.LoginOptions{
+		DeviceID: clientAuthData.DeviceID,
+		Cookies:  clientAuthData.Cookies,
+	}); err != nil {
+		return nil, err
+	}
+	return sess.QueryDevice()
+}
+
 func SetTrusted(serverAddress string, serverPort int, authData []byte, trusted bool, bindInterface string, autoDetectInterface bool, localDNSServer, debugTLSLogFile string) (err error) {
 	var clientAuthData auth.ClientAuthData
 	if authData != nil {
@@ -299,13 +347,13 @@ func SetTrusted(serverAddress string, serverPort int, authData []byte, trusted b
 	}
 
 	if trusted {
-		if result.DeviceTrusted {
+		if result.IsTrusted() {
 			log.Println("Device already trusted, skipping")
 			return nil
 		}
 		return sess.TrustDevice([]string{result.SelfID})
 	} else {
-		if !result.DeviceTrusted {
+		if !result.IsTrusted() {
 			log.Println("Device already untrusted, skipping")
 			return nil
 		}
@@ -393,6 +441,9 @@ func (c *Client) Setup(options SetupOptions) ([]byte, error) {
 			return nil, err
 		}
 
+		if options.AutoTrustDevice {
+			tryAutoTrustDevice(sess)
+		}
 	}
 	authData, err := json.Marshal(clientAuthData)
 	if err != nil {
@@ -452,4 +503,34 @@ func resolveServerVersionInfo(cached, fetched []byte, fetchErr error) ([]byte, e
 func buildConnectionID(deviceID string) string {
 	sum := md5.Sum([]byte(deviceID))
 	return fmt.Sprintf("%X-%d", sum, time.Now().UnixMicro())
+}
+
+func tryAutoTrustDevice(sess *auth.Session) {
+	result, err := sess.QueryDevice()
+	if err != nil {
+		log.Printf("WARN: Failed to query trusted device status: %v", err)
+		return
+	}
+	if result.IsTrusted() {
+		log.Printf("Trusted device already bound (count=%d max=%d)", result.CurrentTrustDeviceCount, result.MaxDeviceCount)
+		return
+	}
+	if !result.TrustDeviceConfig.Enable || result.TrustDeviceConfig.EnableSelfBind != 1 {
+		log.Printf("WARN: Server policy does not permit self-binding trusted devices (enable=%v self_bind=%d)",
+			result.TrustDeviceConfig.Enable, result.TrustDeviceConfig.EnableSelfBind)
+		return
+	}
+	if result.SelfID == "" {
+		log.Printf("WARN: queryDevice returned empty selfId; skipping auto trust binding")
+		return
+	}
+	if err := sess.TrustDevice([]string{result.SelfID}); err != nil {
+		if strings.Contains(err.Error(), "73700001") {
+			log.Printf("WARN: Auto trust device requires enhanced auth (73700001 / SMS); will retry after next SMS login")
+		} else {
+			log.Printf("WARN: Auto trust device binding failed: %v", err)
+		}
+		return
+	}
+	log.Printf("Trusted device bound successfully (reduces future SMS prompts)")
 }

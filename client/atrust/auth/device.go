@@ -1,3 +1,4 @@
+// Modified by shtech-connect on 2026-12-21 (AGPL-3.0); see PATCHES.md.
 package auth
 
 import (
@@ -11,9 +12,55 @@ import (
 	"github.com/mythologyli/zju-connect/log"
 )
 
+type TrustedDevice struct {
+	ID           string `json:"id"`
+	DeviceName   string `json:"deviceName"`
+	DeviceType   string `json:"deviceType"`
+	OS           string `json:"os"`
+	OSVersion    string `json:"osVersion"`
+	LastLoginIP  string `json:"lastLoginIp"`
+	OnlineStatus bool   `json:"onlineStatus"`
+}
+
+type TrustDeviceConfig struct {
+	Enable         bool `json:"enable"`
+	EnableSelfBind int  `json:"enableSelfBind"`
+	Limit          int  `json:"limit"`
+	PCLimit        int  `json:"pcLimit"`
+	MobileLimit    int  `json:"mobileLimit"`
+}
+
 type QueryDeviceResult struct {
-	SelfID        string `json:"selfId"`
-	DeviceTrusted bool   `json:"deviceTrusted"`
+	SelfID                  string            `json:"selfId"`
+	DeviceTrusted           bool              `json:"deviceTrusted"`
+	CurrentTrustStatus      *int              `json:"currentTrustStatus,omitempty"`
+	CurrentTrustDeviceCount int               `json:"currentTrustDeviceCount,omitempty"`
+	MaxDeviceCount          int               `json:"maxDeviceCount,omitempty"`
+	TrustDeviceConfig       TrustDeviceConfig `json:"trustDeviceConfig,omitempty"`
+	Devices                 []TrustedDevice   `json:"data,omitempty"`
+}
+
+// IsTrusted handles both upstream boolean deviceTrusted and ShanghaiTech's
+// integer currentTrustStatus (1 = trusted, 0 = untrusted) as well as selfId
+// membership in the trusted device list.
+func (r *QueryDeviceResult) IsTrusted() bool {
+	if r == nil {
+		return false
+	}
+	if r.DeviceTrusted {
+		return true
+	}
+	if r.CurrentTrustStatus != nil && *r.CurrentTrustStatus == 1 {
+		return true
+	}
+	if r.SelfID != "" {
+		for _, d := range r.Devices {
+			if d.ID == r.SelfID {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (s *Session) QueryDevice() (*QueryDeviceResult, error) {
@@ -40,12 +87,9 @@ func (s *Session) QueryDevice() (*QueryDeviceResult, error) {
 	log.DebugPrintf("Received query device: %s", string(body))
 
 	var re struct {
-		Code    int    `json:"code"`
-		Message string `json:"message"`
-		Data    struct {
-			SelfID        string `json:"selfId"`
-			DeviceTrusted bool   `json:"deviceTrusted"`
-		} `json:"data"`
+		Code    int               `json:"code"`
+		Message string            `json:"message"`
+		Data    QueryDeviceResult `json:"data"`
 	}
 	err = json.Unmarshal(body, &re)
 	if err != nil {
@@ -58,10 +102,8 @@ func (s *Session) QueryDevice() (*QueryDeviceResult, error) {
 		return nil, fmt.Errorf("queryDevice failed with code %d: %s", re.Code, re.Message)
 	}
 
-	return &QueryDeviceResult{
-		SelfID:        re.Data.SelfID,
-		DeviceTrusted: re.Data.DeviceTrusted,
-	}, nil
+	result := re.Data
+	return &result, nil
 }
 
 func (s *Session) TrustDevice(idList []string) error {

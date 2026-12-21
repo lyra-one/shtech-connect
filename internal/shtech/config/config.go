@@ -64,6 +64,7 @@ type Config struct {
 	WatchMaxFails      int       `json:"watch_max_fails"`
 	ReloginCooldownSec int       `json:"relogin_cooldown_sec"`
 	ProxyMode          ProxyMode `json:"proxy_mode"`
+	AutoTrust          bool      `json:"auto_trust"`
 	Debug              bool      `json:"debug"`
 	StateDir           string    `json:"-"`
 }
@@ -85,6 +86,7 @@ func Default() Config {
 		WatchMaxFails:      DefaultWatchMaxFails,
 		ReloginCooldownSec: DefaultReloginCooldown,
 		ProxyMode:          ProxyModeAuto,
+		AutoTrust:          true,
 		StateDir:           DefaultStateDir(),
 	}
 }

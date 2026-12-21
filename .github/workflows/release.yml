@@ -54,13 +54,14 @@ jobs:
           go build -trimpath \
             -ldflags "-s -w -X main.version=${VERSION} -X main.commit=${COMMIT} -X main.buildDate=${BUILT}" \
             -o "${OUT}" ./cmd/shtech-connect
+          cp LICENSE README.md PATCHES.md dist/
           cd dist
           if [ "${GOOS}" = "windows" ]; then
-            zip -9 "shtech-connect-${GOOS}-${GOARCH}.zip" "shtech-connect.exe"
-            rm -f "shtech-connect.exe"
+            zip -9 "shtech-connect-${GOOS}-${GOARCH}.zip" "shtech-connect.exe" LICENSE README.md PATCHES.md
+            rm -f "shtech-connect.exe" LICENSE README.md PATCHES.md
           else
-            tar -czf "shtech-connect-${GOOS}-${GOARCH}.tar.gz" "shtech-connect"
-            rm -f "shtech-connect"
+            tar -czf "shtech-connect-${GOOS}-${GOARCH}.tar.gz" "shtech-connect" LICENSE README.md PATCHES.md
+            rm -f "shtech-connect" LICENSE README.md PATCHES.md
           fi
       - uses: actions/upload-artifact@v4
         with:

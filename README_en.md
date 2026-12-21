@@ -1,3 +1,5 @@
+> **Note:** This file is the unmodified English README from upstream [`Mythologyli/zju-connect v1.3.1`](https://github.com/Mythologyli/zju-connect) kept for reference. For `shtech-connect` documentation, see [README.md](README.md) and [PATCHES.md](PATCHES.md).
+
 # ZJU Connect
 
 > 🚫 **Disclaimer**

@@ -1,3 +1,4 @@
+// Modified by shtech-connect on 2026-12-21 (AGPL-3.0); see PATCHES.md.
 package atrust
 
 import (
@@ -501,17 +502,11 @@ func (c *Client) DialTCP(ctx context.Context, addr *net.TCPAddr) (net.Conn, erro
 		return nil, fmt.Errorf("host:%s port:%d is not resource: %w", addr.IP, addr.Port, client.ErrResourceNotFound)
 	}
 
-	c.BestNodesRWMutex.RLock()
-	nodeAddr := c.BestNodes[nodeGroupID]
-	if nodeAddr == "" {
-		nodeAddr = c.BestNodes[c.MajorNodeGroup]
-	}
-	c.BestNodesRWMutex.RUnlock()
-	if nodeAddr == "" {
-		return nil, fmt.Errorf("no available aTrust node for group %q", nodeGroupID)
-	}
-	conn, err := dialTLSContext(ctx, c.underlayDialer, "tcp", nodeAddr, tunnelTLSConfig(c.tlsKeyLogWriter))
+	conn, _, err := c.dialNodeTLS(ctx, nodeGroupID, tunnelTLSConfig(c.tlsKeyLogWriter))
 	if err != nil {
+		if strings.Contains(err.Error(), "no available aTrust node") {
+			return nil, err
+		}
 		return nil, fmt.Errorf("failed to connect to aTrust server: %w", err)
 	}
 	if err := conn.SetReadDeadline(tcpTunnelHandshakeDeadline(ctx, time.Now())); err != nil {

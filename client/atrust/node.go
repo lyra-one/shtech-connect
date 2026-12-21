@@ -1,8 +1,13 @@
+// Modified by shtech-connect on 2026-12-21 (AGPL-3.0); see PATCHES.md.
 package atrust
 
 import (
 	"context"
+	"crypto/tls"
+	"errors"
+	"fmt"
 	"io"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -12,7 +17,12 @@ import (
 	"github.com/mythologyli/zju-connect/log"
 )
 
-const pingNum = 3
+const (
+	pingNum                = 3
+	defaultRaceStagger     = 200 * time.Millisecond
+	defaultNodeCooldown    = 45 * time.Second
+	defaultNodeDialTimeout = 5 * time.Second
+)
 
 type NodeGroup struct {
 	WAN []string
@@ -275,4 +285,267 @@ func (c *Client) updateBestNodes(ctx context.Context, interval time.Duration) {
 			tunnel.evictStaleConns(merged, c.MajorNodeGroup)
 		}
 	}
+}
+
+// GatewayAddrs returns a sorted, deduplicated list of all configured WAN and
+// LAN gateway host:port addresses across all node groups.
+func (c *Client) GatewayAddrs() []string {
+	seen := make(map[string]struct{})
+	for _, ng := range c.NodeGroups {
+		for _, addr := range ng.WAN {
+			if a := strings.TrimSpace(addr); a != "" {
+				seen[a] = struct{}{}
+			}
+		}
+		for _, addr := range ng.LAN {
+			if a := strings.TrimSpace(addr); a != "" {
+				seen[a] = struct{}{}
+			}
+		}
+	}
+	addrs := make([]string, 0, len(seen))
+	for a := range seen {
+		addrs = append(addrs, a)
+	}
+	sort.Strings(addrs)
+	return addrs
+}
+
+func (c *Client) candidateNodes(nodeGroupID string) []string {
+	seen := make(map[string]struct{})
+	ordered := make([]string, 0, 4)
+	add := func(addr string) {
+		addr = strings.TrimSpace(addr)
+		if addr == "" {
+			return
+		}
+		if _, ok := seen[addr]; ok {
+			return
+		}
+		seen[addr] = struct{}{}
+		ordered = append(ordered, addr)
+	}
+
+	c.BestNodesRWMutex.RLock()
+	add(c.BestNodes[nodeGroupID])
+	if c.MajorNodeGroup != "" && c.MajorNodeGroup != nodeGroupID {
+		add(c.BestNodes[c.MajorNodeGroup])
+	}
+	c.BestNodesRWMutex.RUnlock()
+
+	ng := c.NodeGroups[nodeGroupID]
+	for _, addr := range ng.WAN {
+		add(addr)
+	}
+	for _, addr := range ng.LAN {
+		add(addr)
+	}
+	if len(ordered) == 0 && c.MajorNodeGroup != "" && c.MajorNodeGroup != nodeGroupID {
+		major := c.NodeGroups[c.MajorNodeGroup]
+		for _, addr := range major.WAN {
+			add(addr)
+		}
+		for _, addr := range major.LAN {
+			add(addr)
+		}
+	}
+	if len(ordered) <= 1 {
+		return ordered
+	}
+
+	now := time.Now()
+	ready := make([]string, 0, len(ordered))
+	cooling := make([]string, 0)
+	c.nodeCooldownMu.Lock()
+	for _, addr := range ordered {
+		if until, ok := c.nodeCooldown[addr]; ok && until.After(now) {
+			cooling = append(cooling, addr)
+			continue
+		}
+		if _, ok := c.nodeCooldown[addr]; ok {
+			delete(c.nodeCooldown, addr)
+		}
+		ready = append(ready, addr)
+	}
+	c.nodeCooldownMu.Unlock()
+	return append(ready, cooling...)
+}
+
+func (c *Client) markNodeFailed(addr string) {
+	c.nodeCooldownMu.Lock()
+	if c.nodeCooldown == nil {
+		c.nodeCooldown = make(map[string]time.Time)
+	}
+	prev, had := c.nodeCooldown[addr]
+	until := time.Now().Add(defaultNodeCooldown)
+	c.nodeCooldown[addr] = until
+	c.nodeCooldownMu.Unlock()
+	if !had || !prev.After(time.Now()) {
+		log.Printf("WARN: Node TLS dial failed; cooling down node=%s for %s", addr, defaultNodeCooldown)
+	}
+}
+
+func (c *Client) markNodeSucceeded(nodeGroupID, addr string) {
+	c.nodeCooldownMu.Lock()
+	delete(c.nodeCooldown, addr)
+	c.nodeCooldownMu.Unlock()
+
+	targetGroup := nodeGroupID
+	if targetGroup == "" {
+		targetGroup = c.MajorNodeGroup
+	}
+	if targetGroup == "" {
+		return
+	}
+	c.BestNodesRWMutex.Lock()
+	if c.BestNodes == nil {
+		c.BestNodes = make(map[string]string)
+	}
+	prev := c.BestNodes[targetGroup]
+	if prev != addr {
+		c.BestNodes[targetGroup] = addr
+		c.BestNodesRWMutex.Unlock()
+		log.Printf("Node switched via staggered race: group=%s prev=%s winner=%s", targetGroup, prev, addr)
+		return
+	}
+	c.BestNodesRWMutex.Unlock()
+}
+
+type tlsNodeDialFunc func(ctx context.Context, addr string, cfg *tls.Config) (*tls.Conn, error)
+
+func drainRaceResults(resCh <-chan raceDialResult, remaining int) {
+	if remaining <= 0 {
+		return
+	}
+	go func() {
+		for i := 0; i < remaining; i++ {
+			r := <-resCh
+			if r.conn != nil {
+				_ = r.conn.Close()
+			}
+		}
+	}()
+}
+
+type raceDialResult struct {
+	addr string
+	conn *tls.Conn
+	err  error
+}
+
+// raceDialTLS launches candidates with staggered delays and returns the first
+// connection that completes a full TLS handshake (never trusting bare TCP SYN,
+// which a transparent proxy loop would falsely accept).
+func raceDialTLS(ctx context.Context, candidates []string, cfg *tls.Config, stagger time.Duration, dialFn tlsNodeDialFunc, onFail func(string)) (*tls.Conn, string, error) {
+	if len(candidates) == 0 {
+		return nil, "", errors.New("no candidate nodes")
+	}
+	if len(candidates) == 1 {
+		conn, err := dialFn(ctx, candidates[0], cfg)
+		if err != nil {
+			if ctx.Err() == nil && onFail != nil {
+				onFail(candidates[0])
+			}
+			return nil, "", err
+		}
+		return conn, candidates[0], nil
+	}
+	if stagger <= 0 {
+		stagger = defaultRaceStagger
+	}
+
+	raceCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	resCh := make(chan raceDialResult, len(candidates))
+	launched := 0
+	completed := 0
+	launch := func() {
+		addr := candidates[launched]
+		launched++
+		go func(target string) {
+			conn, err := dialFn(raceCtx, target, cfg)
+			resCh <- raceDialResult{addr: target, conn: conn, err: err}
+		}(addr)
+	}
+
+	launch()
+	timer := time.NewTimer(stagger)
+	defer func() {
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+	}()
+	timerC := timer.C
+
+	var errs []error
+	for completed < len(candidates) {
+		select {
+		case res := <-resCh:
+			completed++
+			if res.err == nil && res.conn != nil {
+				cancel()
+				drainRaceResults(resCh, launched-completed)
+				return res.conn, res.addr, nil
+			}
+			if raceCtx.Err() == nil && onFail != nil {
+				onFail(res.addr)
+			}
+			if res.err != nil {
+				errs = append(errs, fmt.Errorf("%s: %w", res.addr, res.err))
+			}
+			if launched < len(candidates) && raceCtx.Err() == nil {
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				launch()
+				if launched < len(candidates) {
+					timer.Reset(stagger)
+					timerC = timer.C
+				} else {
+					timerC = nil
+				}
+			}
+		case <-timerC:
+			if launched < len(candidates) && raceCtx.Err() == nil {
+				launch()
+				if launched < len(candidates) {
+					timer.Reset(stagger)
+					timerC = timer.C
+				} else {
+					timerC = nil
+				}
+			} else {
+				timerC = nil
+			}
+		case <-ctx.Done():
+			cancel()
+			drainRaceResults(resCh, launched-completed)
+			return nil, "", ctx.Err()
+		}
+	}
+	return nil, "", fmt.Errorf("all aTrust gateways failed: %w", errors.Join(errs...))
+}
+
+func (c *Client) dialNodeTLS(ctx context.Context, nodeGroupID string, cfg *tls.Config) (*tls.Conn, string, error) {
+	candidates := c.candidateNodes(nodeGroupID)
+	if len(candidates) == 0 {
+		return nil, "", fmt.Errorf("no available aTrust node for group %q", nodeGroupID)
+	}
+	conn, winner, err := raceDialTLS(ctx, candidates, cfg, defaultRaceStagger, func(attemptCtx context.Context, addr string, tlsCfg *tls.Config) (*tls.Conn, error) {
+		dialCtx, cancel := context.WithTimeout(attemptCtx, defaultNodeDialTimeout)
+		defer cancel()
+		return dialTLSContext(dialCtx, c.underlayDialer, "tcp", addr, tlsCfg)
+	}, c.markNodeFailed)
+	if err != nil {
+		return nil, "", err
+	}
+	c.markNodeSucceeded(nodeGroupID, winner)
+	return conn, winner, nil
 }

@@ -298,7 +298,7 @@ func (e *Engine) startSession(ctx context.Context, traceID string, dnsAddr strin
 
 	var clientData []byte
 	if forceRelogin {
-		if _, err := os.Stat(e.cfg.ClientDataFile()); err == nil {
+		if raw, err := os.ReadFile(e.cfg.ClientDataFile()); err == nil {
 			backup := e.cfg.ClientDataFile() + ".bak-invalid-" + time.Now().Format("20060102-150405")
 			if err := os.Rename(e.cfg.ClientDataFile(), backup); err != nil {
 				e.logger.Warn("auth", "backup_session_failed", "failed to backup expired client-data",
@@ -306,6 +306,19 @@ func (e *Engine) startSession(ctx context.Context, traceID string, dnsAddr strin
 			} else {
 				e.logger.Info("auth", "session_cleared", fmt.Sprintf("backed up expired session to %s", filepath.Base(backup)),
 					slog.String("trace_id", traceID))
+			}
+			// Preserve device_id across forced re-logins so trusted-device binding stays valid.
+			var prev auth.ClientAuthData
+			if json.Unmarshal(raw, &prev) == nil && prev.DeviceID != "" {
+				preserved := auth.ClientAuthData{
+					DeviceID:          prev.DeviceID,
+					ServerVersionInfo: prev.ServerVersionInfo,
+				}
+				if b, mErr := json.Marshal(preserved); mErr == nil {
+					clientData = b
+					e.logger.Info("auth", "device_id_preserved", "preserved device identity across forced relogin for trusted-device binding",
+						slog.String("trace_id", traceID))
+				}
 			}
 		}
 	} else {
@@ -345,6 +358,7 @@ func (e *Engine) startSession(ctx context.Context, traceID string, dnsAddr strin
 		LoginMethod:              loginMethod,
 		ClientData:               clientData,
 		BestNodesRefreshInterval: time.Duration(e.cfg.NodeRefreshSeconds) * time.Second,
+		AutoTrustDevice:          e.cfg.AutoTrust,
 	})
 	if err != nil {
 		vpnClient.Close()
@@ -408,6 +422,13 @@ func (e *Engine) startSession(ctx context.Context, traceID string, dnsAddr strin
 	go vpnStack.Run()
 
 	vpnDialer := dial.NewDialer(vpnStack, vpnResolver, ipResources, false, "")
+	gatewayAddrs := vpnClient.GatewayAddrs()
+	vpnDialer.SetBlockedAddrs(gatewayAddrs)
+	if len(gatewayAddrs) > 0 {
+		e.logger.Info("engine", "loopback_guard_enabled",
+			fmt.Sprintf("gateway loopback circuit breaker armed (%d endpoints: %s)", len(gatewayAddrs), strings.Join(gatewayAddrs, ", ")),
+			slog.String("trace_id", traceID))
+	}
 	go service.ServeSocks5(e.cfg.SocksBind, vpnDialer, vpnResolver, "", "")
 	go service.ServeHTTP(e.cfg.HTTPBind, vpnDialer)
 
