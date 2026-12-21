@@ -243,6 +243,55 @@ type sessionHandle struct {
 	close  func()
 }
 
+func (e *Engine) acquireCASCallback(ctx context.Context, traceID string) (string, error) {
+	e.setState(StateAuth, traceID, "authenticating via ShanghaiTech CAS")
+	creds, credErr := cred.Load(e.cfg.StateDir)
+	if credErr != nil {
+		if !term.IsTerminal(int(os.Stdin.Fd())) {
+			return "", errors.New("AUTH_NO_CREDENTIALS: no saved credentials (run 'shtech-connect login' or set SHTECH_USERNAME and SHTECH_PASSWORD)")
+		}
+		e.logger.Warn("auth", "no_saved_credentials", "no saved credentials found; prompting for username and password", slog.String("trace_id", traceID))
+		reader := bufio.NewReader(os.Stdin)
+		fmt.Print("ShanghaiTech username: ")
+		username, readErr := reader.ReadString('\n')
+		if readErr != nil {
+			return "", fmt.Errorf("AUTH_NO_CREDENTIALS: read username: %w", readErr)
+		}
+		username = strings.TrimSpace(username)
+		fmt.Print("ShanghaiTech password (hidden): ")
+		pwBytes, readErr := term.ReadPassword(int(os.Stdin.Fd()))
+		fmt.Println()
+		if readErr != nil {
+			return "", fmt.Errorf("AUTH_NO_CREDENTIALS: read password: %w", readErr)
+		}
+		if username == "" || len(pwBytes) == 0 {
+			return "", errors.New("AUTH_NO_CREDENTIALS: empty username or password")
+		}
+		creds = cred.Credentials{Username: username, Password: string(pwBytes), Source: "interactive"}
+		fmt.Print("Save credentials securely to OS keyring for automatic login? [Y/n]: ")
+		answer, _ := reader.ReadString('\n')
+		answer = strings.ToLower(strings.TrimSpace(answer))
+		if answer == "" || answer == "y" || answer == "yes" {
+			if loc, saveErr := cred.Save(e.cfg.StateDir, creds.Username, creds.Password); saveErr == nil {
+				e.logger.Info("auth", "credentials_saved", "saved credentials securely ("+loc+")", slog.String("trace_id", traceID))
+			} else {
+				e.logger.Warn("auth", "credentials_save_failed", "could not save credentials to OS keyring",
+					slog.String("trace_id", traceID), slog.String("err", saveErr.Error()))
+			}
+		}
+	}
+	res, loginErr := cas.Login(ctx, creds.Username, creds.Password, e.cfg.ServerAddress)
+	if loginErr != nil {
+		if errors.Is(loginErr, cas.ErrCaptchaRequired) {
+			return "", fmt.Errorf("CAPTCHA_REQUIRED: %w", loginErr)
+		}
+		return "", fmt.Errorf("CAS login failed: %w", loginErr)
+	}
+	e.logger.Info("auth", "cas_ticket_acquired", fmt.Sprintf("acquired CAS ticket using %s credentials", creds.Source),
+		slog.String("trace_id", traceID))
+	return res.CallbackURL, nil
+}
+
 func (e *Engine) startSession(ctx context.Context, traceID string, dnsAddr string, forceRelogin bool) (*sessionHandle, error) {
 	startTime := time.Now()
 	hook_func.ResetTerminalFuncs()
@@ -273,54 +322,12 @@ func (e *Engine) startSession(ctx context.Context, traceID string, dnsAddr strin
 		return nil, fmt.Errorf("create underlay dialer: %w", err)
 	}
 
-	var casTicket string
-	if forceRelogin || len(clientData) == 0 {
-		e.setState(StateAuth, traceID, "authenticating via ShanghaiTech CAS")
-		creds, credErr := cred.Load(e.cfg.StateDir)
-		if credErr != nil {
-			if !term.IsTerminal(int(os.Stdin.Fd())) {
-				_ = underlayDialer.Close()
-				return nil, errors.New("AUTH_NO_CREDENTIALS: no saved credentials (run 'shtech-connect login' or set SHTECH_USERNAME and SHTECH_PASSWORD)")
-			}
-			e.logger.Warn("auth", "no_saved_credentials", "no saved credentials found; prompting interactively", slog.String("trace_id", traceID))
-			fmt.Print("ShanghaiTech username: ")
-			reader := bufio.NewReader(os.Stdin)
-			username, readErr := reader.ReadString('\n')
-			if readErr != nil {
-				_ = underlayDialer.Close()
-				return nil, fmt.Errorf("AUTH_NO_CREDENTIALS: read username: %w", readErr)
-			}
-			username = strings.TrimSpace(username)
-			fmt.Print("ShanghaiTech password (hidden): ")
-			pwBytes, readErr := term.ReadPassword(int(os.Stdin.Fd()))
-			fmt.Println()
-			if readErr != nil {
-				_ = underlayDialer.Close()
-				return nil, fmt.Errorf("AUTH_NO_CREDENTIALS: read password: %w", readErr)
-			}
-			if username == "" || len(pwBytes) == 0 {
-				_ = underlayDialer.Close()
-				return nil, errors.New("AUTH_NO_CREDENTIALS: empty username or password")
-			}
-			creds = cred.Credentials{Username: username, Password: string(pwBytes), Source: "interactive"}
-		}
-		res, loginErr := cas.Login(ctx, creds.Username, creds.Password, e.cfg.ServerAddress)
-		if loginErr != nil {
-			_ = underlayDialer.Close()
-			if errors.Is(loginErr, cas.ErrCaptchaRequired) {
-				return nil, fmt.Errorf("CAPTCHA_REQUIRED: %w", loginErr)
-			}
-			return nil, fmt.Errorf("CAS login failed: %w", loginErr)
-		}
-		casTicket = res.Ticket
-		e.logger.Info("auth", "cas_ticket_acquired", fmt.Sprintf("acquired CAS ticket using %s credentials", creds.Source),
-			slog.String("trace_id", traceID))
-	}
-
+	// Lazy callback provider handles missing sessions, forced relogins, AND expired cached
+	// sessions rejected by the server—never falling back to manual callback URL prompts.
 	loginMethod, err := auth.NewLoginMethod(auth.LoginMethodOptions{
-		AuthType:  e.cfg.AuthType,
-		Domain:    e.cfg.LoginDomain,
-		CASTicket: casTicket,
+		AuthType:            e.cfg.AuthType,
+		Domain:              e.cfg.LoginDomain,
+		CASCallbackProvider: func(string) (string, error) { return e.acquireCASCallback(ctx, traceID) },
 	})
 	if err != nil {
 		_ = underlayDialer.Close()

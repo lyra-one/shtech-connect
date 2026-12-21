@@ -14,3 +14,5 @@
    - Annotated TCP KeepAlive DNS errors using `resolve.RewriteDNSError`.
 5. **`internal/hook_func/terminal_func.go`**:
    - Added `ResetTerminalFuncs()` so in-process session restarts do not accumulate stale cleanup closures.
+6. **`client/atrust/auth/cas.go` & `client/atrust/auth/login_method.go`**:
+   - Added optional `CASCallbackProvider func(loginURL string) (string, error)` so `shtech-connect` never falls back to the manual `Please enter the callback url:` prompt (including when a cached `client-data.json` is expired on the server).

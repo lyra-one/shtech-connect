@@ -10,8 +10,9 @@ import (
 )
 
 type CASLogin struct {
-	Domain string
-	Ticket string
+	Domain           string
+	Ticket           string
+	CallbackProvider func(loginURL string) (string, error)
 }
 
 func (m CASLogin) AuthType() string {
@@ -23,16 +24,30 @@ func (m CASLogin) LoginDomain() string {
 }
 
 func (m CASLogin) login(s *Session, authInfo AuthInfo) error {
-	return s.loginAuthCas(authInfo.LoginURL, m.Domain, m.Ticket)
+	return s.loginAuthCas(authInfo.LoginURL, m.Domain, m.Ticket, m.CallbackProvider)
 }
 
-func (s *Session) loginAuthCas(loginURL, loginDomain, ticket string) error {
+func (s *Session) loginAuthCas(loginURL, loginDomain, ticket string, provider func(string) (string, error)) error {
 	callback := s.casCallbackFromTicket(loginDomain, ticket)
 	if ticket == "" {
 		var err error
-		callback, err = s.interactiveCas(loginURL)
-		if err != nil {
-			return err
+		if provider != nil {
+			callback, err = provider(loginURL)
+			if err != nil {
+				return err
+			}
+			callbackURL, parseErr := url.Parse(callback)
+			if parseErr != nil {
+				return parseErr
+			}
+			if valErr := validateCASCallbackURL(callbackURL, s.baseHost); valErr != nil {
+				return valErr
+			}
+		} else {
+			callback, err = s.interactiveCas(loginURL)
+			if err != nil {
+				return err
+			}
 		}
 	}
 

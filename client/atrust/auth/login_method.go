@@ -3,14 +3,15 @@ package auth
 import "fmt"
 
 type LoginMethodOptions struct {
-	AuthType      string
-	Username      string
-	Password      string
-	Phone         string
-	Domain        string
-	GraphCodeFile string
-	CASTicket     string
-	OAuth2Code    string
+	AuthType            string
+	Username            string
+	Password            string
+	Phone               string
+	Domain              string
+	GraphCodeFile       string
+	CASTicket           string
+	CASCallbackProvider func(loginURL string) (string, error)
+	OAuth2Code          string
 }
 
 func NewLoginMethod(options LoginMethodOptions) (LoginMethod, error) {
@@ -34,8 +35,9 @@ func NewLoginMethod(options LoginMethodOptions) (LoginMethod, error) {
 		}, nil
 	case "auth/cas":
 		return CASLogin{
-			Domain: options.Domain,
-			Ticket: options.CASTicket,
+			Domain:           options.Domain,
+			Ticket:           options.CASTicket,
+			CallbackProvider: options.CASCallbackProvider,
 		}, nil
 	case "auth/httpsOauth2":
 		return HTTPSOauth2Login{
