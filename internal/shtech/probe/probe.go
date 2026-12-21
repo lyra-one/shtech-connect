@@ -138,14 +138,31 @@ func ProbeSOCKS5(proxyAddr, target string, timeout time.Duration) ChannelResult 
 	if _, err := conn.Write(req); err != nil {
 		return ChannelResult{Channel: "socks5", Code: CodeUnknown, LatencyMS: time.Since(start).Milliseconds(), Message: err.Error()}
 	}
-	reply := make([]byte, 2)
-	if _, err := io.ReadFull(conn, reply); err != nil {
+	reply := make([]byte, 10)
+	if _, err := io.ReadFull(conn, reply[:2]); err != nil {
 		code := CodeUnknown
 		var nerr net.Error
 		if errors.As(err, &nerr) && nerr.Timeout() {
 			code = CodeTimeout
 		}
 		return ChannelResult{Channel: "socks5", Code: code, LatencyMS: time.Since(start).Milliseconds(), Message: err.Error()}
+	}
+	// Drain the rest of the SOCKS5 reply header so closing does not trigger a TCP RST.
+	if _, err := io.ReadFull(conn, reply[2:4]); err == nil {
+		switch reply[3] {
+		case 0x01: // IPv4 + port
+			_, _ = io.ReadFull(conn, make([]byte, 6))
+		case 0x04: // IPv6 + port
+			_, _ = io.ReadFull(conn, make([]byte, 18))
+		case 0x03: // domain
+			lbuf := make([]byte, 1)
+			if _, err := io.ReadFull(conn, lbuf); err == nil {
+				_, _ = io.ReadFull(conn, make([]byte, int(lbuf[0])+2))
+			}
+		}
+	}
+	if tc, ok := conn.(*net.TCPConn); ok {
+		_ = tc.CloseWrite()
 	}
 	lat := time.Since(start).Milliseconds()
 	if reply[1] == 0x00 {

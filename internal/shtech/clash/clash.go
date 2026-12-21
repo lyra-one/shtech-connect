@@ -10,13 +10,14 @@ import (
 )
 
 type Status struct {
-	Running       bool   `json:"running"`
-	ConfigPath    string `json:"config_path,omitempty"`
-	HasProcessDir bool   `json:"has_process_direct"`
-	HasAuthCIDR   bool   `json:"has_auth_cidr_direct"`
-	HasVPNRule    bool   `json:"has_vpn_direct"`
-	HasIDSRule    bool   `json:"has_ids_direct"`
-	Summary       string `json:"summary"`
+	Running        bool   `json:"running"`
+	ConfigPath     string `json:"config_path,omitempty"`
+	HasProcessDir  bool   `json:"has_process_direct"`
+	HasLegacyZJU   bool   `json:"has_legacy_zju_direct,omitempty"`
+	HasAuthCIDR    bool   `json:"has_auth_cidr_direct"`
+	HasVPNRule     bool   `json:"has_vpn_direct"`
+	HasIDSRule     bool   `json:"has_ids_direct"`
+	Summary        string `json:"summary"`
 }
 
 func ConfigCandidates() []string {
@@ -48,22 +49,15 @@ func IsRunning() bool {
 	return isRunningOS()
 }
 
-func Inspect(binaryName string) Status {
-	st := Status{Running: IsRunning()}
-	for _, p := range ConfigCandidates() {
-		data, err := os.ReadFile(p)
-		if err != nil {
-			continue
-		}
-		st.ConfigPath = p
-		content := string(data)
-		st.HasProcessDir = strings.Contains(content, "PROCESS-NAME,"+binaryName+",DIRECT") ||
-			strings.Contains(content, "PROCESS-NAME,zju-connect,DIRECT") ||
+func InspectContent(binaryName, content, configPath string, running bool) Status {
+	st := Status{Running: running, ConfigPath: configPath}
+	if content != "" {
+		st.HasProcessDir = strings.Contains(content, "PROCESS-NAME,"+binaryName+",DIRECT")
+		st.HasLegacyZJU = strings.Contains(content, "PROCESS-NAME,zju-connect,DIRECT") ||
 			strings.Contains(content, "PROCESS-NAME,zju-connect.exe,DIRECT")
 		st.HasAuthCIDR = strings.Contains(content, "IP-CIDR,59.78.171.0/24,DIRECT")
 		st.HasVPNRule = strings.Contains(content, "DOMAIN,vpn.shanghaitech.edu.cn,DIRECT")
 		st.HasIDSRule = strings.Contains(content, "DOMAIN,ids.shanghaitech.edu.cn,DIRECT")
-		break
 	}
 	switch {
 	case !st.Running && st.ConfigPath == "":
@@ -74,10 +68,24 @@ func Inspect(binaryName string) Status {
 		st.Summary = "clash running; generated config not found"
 	case st.HasProcessDir && st.HasAuthCIDR && st.HasVPNRule && st.HasIDSRule:
 		st.Summary = "clash running; DIRECT rules complete"
+	case !st.HasProcessDir && st.HasLegacyZJU && st.HasAuthCIDR && st.HasVPNRule && st.HasIDSRule:
+		st.Summary = fmt.Sprintf("clash running; missing PROCESS-NAME,%s,DIRECT (only legacy zju-connect rule found)", binaryName)
 	default:
 		st.Summary = "clash running; missing recommended DIRECT rules"
 	}
 	return st
+}
+
+func Inspect(binaryName string) Status {
+	running := IsRunning()
+	for _, p := range ConfigCandidates() {
+		data, err := os.ReadFile(p)
+		if err != nil {
+			continue
+		}
+		return InspectContent(binaryName, string(data), p, running)
+	}
+	return InspectContent(binaryName, "", "", running)
 }
 
 // ExportRuleProvider renders a Clash/mihomo rule-provider YAML payload from the

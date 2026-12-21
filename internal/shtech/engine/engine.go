@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,6 +13,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"golang.org/x/term"
 
 	atrustclient "github.com/mythologyli/zju-connect/client/atrust"
 	"github.com/mythologyli/zju-connect/client/atrust/auth"
@@ -80,13 +83,24 @@ func New(cfg config.Config, logger *obs.Logger, version string) *Engine {
 	}
 }
 
+func stateLevel(s State) slog.Level {
+	switch s {
+	case StateFailed:
+		return slog.LevelError
+	case StateDegraded:
+		return slog.LevelWarn
+	default:
+		return slog.LevelInfo
+	}
+}
+
 func (e *Engine) setState(next State, traceID, reason string) {
 	e.mu.Lock()
 	prev := e.state
 	e.state = next
 	e.mu.Unlock()
 	if prev != next {
-		e.logger.Info("engine", "state_change", fmt.Sprintf("%s -> %s (%s)", prev, next, reason),
+		e.logger.Log(stateLevel(next), "engine", "state_change", fmt.Sprintf("%s -> %s (%s)", prev, next, reason),
 			slog.String("trace_id", traceID),
 			slog.String("prev_state", string(prev)),
 			slog.String("next_state", string(next)),
@@ -264,21 +278,43 @@ func (e *Engine) startSession(ctx context.Context, traceID string, dnsAddr strin
 		e.setState(StateAuth, traceID, "authenticating via ShanghaiTech CAS")
 		creds, credErr := cred.Load(e.cfg.StateDir)
 		if credErr != nil {
-			e.logger.Warn("auth", "no_saved_credentials", "no saved credentials found; falling back to upstream interactive CAS prompt (run 'shtech-connect login' to save securely)",
-				slog.String("trace_id", traceID))
-		} else {
-			res, loginErr := cas.Login(ctx, creds.Username, creds.Password, e.cfg.ServerAddress)
-			if loginErr != nil {
+			if !term.IsTerminal(int(os.Stdin.Fd())) {
 				_ = underlayDialer.Close()
-				if errors.Is(loginErr, cas.ErrCaptchaRequired) {
-					return nil, fmt.Errorf("CAPTCHA_REQUIRED: %w", loginErr)
-				}
-				return nil, fmt.Errorf("CAS login failed: %w", loginErr)
+				return nil, errors.New("AUTH_NO_CREDENTIALS: no saved credentials (run 'shtech-connect login' or set SHTECH_USERNAME and SHTECH_PASSWORD)")
 			}
-			casTicket = res.Ticket
-			e.logger.Info("auth", "cas_ticket_acquired", fmt.Sprintf("acquired CAS ticket using %s credentials", creds.Source),
-				slog.String("trace_id", traceID))
+			e.logger.Warn("auth", "no_saved_credentials", "no saved credentials found; prompting interactively", slog.String("trace_id", traceID))
+			fmt.Print("ShanghaiTech username: ")
+			reader := bufio.NewReader(os.Stdin)
+			username, readErr := reader.ReadString('\n')
+			if readErr != nil {
+				_ = underlayDialer.Close()
+				return nil, fmt.Errorf("AUTH_NO_CREDENTIALS: read username: %w", readErr)
+			}
+			username = strings.TrimSpace(username)
+			fmt.Print("ShanghaiTech password (hidden): ")
+			pwBytes, readErr := term.ReadPassword(int(os.Stdin.Fd()))
+			fmt.Println()
+			if readErr != nil {
+				_ = underlayDialer.Close()
+				return nil, fmt.Errorf("AUTH_NO_CREDENTIALS: read password: %w", readErr)
+			}
+			if username == "" || len(pwBytes) == 0 {
+				_ = underlayDialer.Close()
+				return nil, errors.New("AUTH_NO_CREDENTIALS: empty username or password")
+			}
+			creds = cred.Credentials{Username: username, Password: string(pwBytes), Source: "interactive"}
 		}
+		res, loginErr := cas.Login(ctx, creds.Username, creds.Password, e.cfg.ServerAddress)
+		if loginErr != nil {
+			_ = underlayDialer.Close()
+			if errors.Is(loginErr, cas.ErrCaptchaRequired) {
+				return nil, fmt.Errorf("CAPTCHA_REQUIRED: %w", loginErr)
+			}
+			return nil, fmt.Errorf("CAS login failed: %w", loginErr)
+		}
+		casTicket = res.Ticket
+		e.logger.Info("auth", "cas_ticket_acquired", fmt.Sprintf("acquired CAS ticket using %s credentials", creds.Source),
+			slog.String("trace_id", traceID))
 	}
 
 	loginMethod, err := auth.NewLoginMethod(auth.LoginMethodOptions{
@@ -327,7 +363,7 @@ func (e *Engine) startSession(ctx context.Context, traceID string, dnsAddr strin
 			e.logger.Warn("clash", "domains_cache_failed", "failed to cache domains list for export-clash-rules",
 				slog.String("trace_id", traceID), slog.String("err", err.Error()))
 		} else {
-			e.logger.Info("clash", "domains_cached", fmt.Sprintf("cached %d campus/journal domains from server resource list", len(domains)),
+			e.logger.Info("clash", "domains_cached", fmt.Sprintf("cached %d domain resources from server list (ip_resources=%d; note: many journals may match IP ranges)", len(domains), len(ipResources)),
 				slog.String("trace_id", traceID))
 		}
 	}

@@ -22,3 +22,22 @@ func TestExportRuleProviderDedupsAndSkipsLoginHosts(t *testing.T) {
 		t.Fatalf("login hosts must not be exported into VPN rule-provider:\n%s", out)
 	}
 }
+
+func TestInspectContentStrictProcessName(t *testing.T) {
+	legacyOnly := strings.Join([]string{
+		"- PROCESS-NAME,zju-connect,DIRECT",
+		"- DOMAIN,ids.shanghaitech.edu.cn,DIRECT",
+		"- DOMAIN,vpn.shanghaitech.edu.cn,DIRECT",
+		"- IP-CIDR,59.78.171.0/24,DIRECT,no-resolve",
+	}, "\n")
+	st := InspectContent("shtech-connect", legacyOnly, "/tmp/clash-verge.yaml", true)
+	if st.HasProcessDir {
+		t.Fatal("legacy zju-connect rule must not satisfy shtech-connect PROCESS-NAME check")
+	}
+	if !st.HasLegacyZJU {
+		t.Fatal("expected HasLegacyZJU=true")
+	}
+	if !strings.Contains(st.Summary, "legacy zju-connect") {
+		t.Fatalf("unexpected summary: %q", st.Summary)
+	}
+}

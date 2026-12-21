@@ -187,7 +187,18 @@ func cmdStatus(args []string) int {
 		fmt.Printf("  Executable  : %s\n", liveInfo.Executable)
 		fmt.Printf("  Proxy mode  : %s | Virtual IP: %s\n", liveInfo.ProxyMode, liveInfo.VirtualIP)
 		if liveInfo.Nodes != nil {
-			fmt.Printf("  Major node  : %s (probed=%s)\n", liveInfo.Nodes.BestNodes[liveInfo.Nodes.MajorGroup], liveInfo.Nodes.LastProbeAt.Format("15:04:05"))
+			major := liveInfo.Nodes.BestNodes[liveInfo.Nodes.MajorGroup]
+			if major != "" {
+				fmt.Printf("  Major node  : %s (probed=%s)\n", major, liveInfo.Nodes.LastProbeAt.Format("15:04:05"))
+			} else if len(liveInfo.Nodes.BestNodes) > 0 {
+				var pairs []string
+				for g, n := range liveInfo.Nodes.BestNodes {
+					pairs = append(pairs, g+"="+n)
+				}
+				fmt.Printf("  Active nodes: %s (probed=%s)\n", strings.Join(pairs, ", "), liveInfo.Nodes.LastProbeAt.Format("15:04:05"))
+			} else {
+				fmt.Printf("  Active nodes: none (probed=%s)\n", liveInfo.Nodes.LastProbeAt.Format("15:04:05"))
+			}
 			for g, kept := range liveInfo.Nodes.Retained {
 				if kept {
 					fmt.Printf("  [WARN] Node group %s is retaining stale node due to probe failure\n", g)
