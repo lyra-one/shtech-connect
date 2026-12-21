@@ -18,7 +18,8 @@ jobs:
         with:
           go-version: "1.25.x"
       - run: go test ./...
-      - run: go vet ./cmd/shtech-connect ./internal/shtech/...
+      - run: go test -race ./dial ./client/atrust ./client/atrust/auth ./internal/shtech/... ./cmd/shtech-connect ./resolve ./internal/hook_func
+      - run: go vet ./cmd/shtech-connect ./internal/shtech/... ./dial ./client/atrust/... ./resolve ./service ./internal/hook_func
 
   build:
     needs: test

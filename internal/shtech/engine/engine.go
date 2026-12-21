@@ -367,17 +367,10 @@ func (e *Engine) startSession(ctx context.Context, traceID string, dnsAddr strin
 					slog.String("trace_id", traceID))
 			}
 			// Preserve device_id across forced re-logins so trusted-device binding stays valid.
-			var prev auth.ClientAuthData
-			if json.Unmarshal(raw, &prev) == nil && prev.DeviceID != "" {
-				preserved := auth.ClientAuthData{
-					DeviceID:          prev.DeviceID,
-					ServerVersionInfo: prev.ServerVersionInfo,
-				}
-				if b, mErr := json.Marshal(preserved); mErr == nil {
-					clientData = b
-					e.logger.Info("auth", "device_id_preserved", "preserved device identity across forced relogin for trusted-device binding",
-						slog.String("trace_id", traceID))
-				}
+			if b := preserveDeviceData(raw); len(b) > 0 {
+				clientData = b
+				e.logger.Info("auth", "device_id_preserved", "preserved device identity across forced relogin for trusted-device binding",
+					slog.String("trace_id", traceID))
 			}
 		}
 	} else {
@@ -688,6 +681,22 @@ func (e *Engine) checkAndUpdate(traceID string, persist func()) probe.DualResult
 	}
 	persist()
 	return res
+}
+
+func preserveDeviceData(raw []byte) []byte {
+	var prev auth.ClientAuthData
+	if err := json.Unmarshal(raw, &prev); err != nil || prev.DeviceID == "" {
+		return nil
+	}
+	preserved := auth.ClientAuthData{
+		DeviceID:          prev.DeviceID,
+		ServerVersionInfo: prev.ServerVersionInfo,
+	}
+	b, err := json.Marshal(preserved)
+	if err != nil {
+		return nil
+	}
+	return b
 }
 
 // Unused helper guard for keeping net import tidy across platforms.
