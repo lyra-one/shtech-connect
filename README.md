@@ -1,113 +1,189 @@
 # shtech-connect
 
-上海科技大学 aTrust VPN 单文件跨平台 CLI，基于 [`Mythologyli/zju-connect v1.3.1`](https://github.com/Mythologyli/zju-connect) 做极小补丁（**AGPL-3.0**）。
+上海科技大学 aTrust VPN 单文件跨平台命令行客户端，基于 [`Mythologyli/zju-connect v1.3.1`](https://github.com/Mythologyli/zju-connect) 构建（[AGPL-3.0](LICENSE)）。
 
-**零 Python、零 WSL、零 OpenSSL、零 `.cmd` 批处理胶水。**
+将上科大默认配置、CAS 无回调交互登录、系统凭据存储、健康探测自愈、系统代理管理与结构化日志集成到单一 `CGO_ENABLED=0` 可执行文件中，无外部脚本或运行时依赖。
 
----
+## 特性
 
-## 核心特性
+- **单一可执行文件**：支持 Windows（`amd64` / `arm64`）、macOS（`arm64` / `amd64`）、Linux（`amd64`）。
+- **内置学校配置**：预置网关 `vpn.shanghaitech.edu.cn:443`、`auth/cas`、登录域 `Shanghaitech.edu.cn`、本地代理 `127.0.0.1:11080`（SOCKS5）与 `127.0.0.1:11081`（HTTP），回退 DNS 默认为 `223.5.5.5`。
+- **内嵌网关解析**：通过临时本机 UDP 端口（`127.0.0.1:0`）结合 DoH 解析网关地址，失败时回退至 `59.78.171.240`，不占用固定端口。
+- **CAS 自动认证**：原生 `crypto/aes` 实现表单密码加密；无论首次登录或会话过期，交互仅涉及学号、隐藏密码与学校要求的验证码。遇到图形验证码时主动中止，不绕过验证。
+- **凭据安全存储**：Windows 使用 DPAPI，macOS 使用 Keychain（经 `security -i` 标准输入写入），Linux 或自动化场景支持环境变量 `SHTECH_USERNAME` / `SHTECH_PASSWORD`。不落盘明文密码。
+- **可观测与自愈**：
+  - 终端输出与结构化 JSON Lines 日志（`events.jsonl`，`2 MB × 5` 自动轮转）双路写入，支持 `trace_id` 串联与敏感字段自动脱敏。
+  - 双通道（HTTP CONNECT / SOCKS5）定期探测，支持会话失效自动重登与冷却退避。
+  - 节点刷新探测全失败时保留上次可用节点并记录 `WARN`，避免误清空可用节点池。
+  - 显式标注远端 DNS 上游地址，并在直连回退 DNS 返回 `198.18.0.0/16` Fake-IP 时输出告警。
 
-- **单一可执行文件（`CGO_ENABLED=0`）**：原生支持 Windows（`amd64` / `arm64`）、macOS（`arm64` / `amd64`）、Linux（`amd64`）。
-- **内置上科大默认配置**：网关 `vpn.shanghaitech.edu.cn:443`、`auth/cas`、`Shanghaitech.edu.cn`、SOCKS5 `127.0.0.1:11080`、HTTP `127.0.0.1:11081`、回退公网 DNS `223.5.5.5`（避免直连校内不可达的 `10.13.6.2`）。
-- **进程内 DoH DNS 兜底**：使用临时端口 `127.0.0.1:0` 自动解析 `vpn.shanghaitech.edu.cn`（DoH 失败回退已验证地址 `59.78.171.240`），彻底去掉外置 `gateway_dns_probe.py` 和固定 `15353` 端口。
-- **无 `callback url` 交互**：内置惰性 `CASCallbackProvider` 与纯 Go AES-128-CBC CAS 登录。无论首次登录、无凭据还是旧会话失效，**交互只限：学号、隐藏密码、验证码（学校要求时）**；遇到图形验证码主动停止，绝不绕过验证。
-- **系统级凭据加密存储**：Windows **DPAPI** / macOS **Keychain**（`security -i` 经 stdin 写入避免 `ps` 泄密）/ 环境变量 `SHTECH_USERNAME` & `SHTECH_PASSWORD`。不落盘明文密码。
-- **可追溯、不吞错的日志与排障**：
-  - 启动首行即打印 `events.jsonl` 日志路径（也可用 `shtech-connect logs --path` 查询）。
-  - 双路输出：终端可读输出 + 结构化 JSON Lines（`2MB × 5` 自动轮转），每条带 `ts`、`level`、`component`、`event`、`trace_id`、`duration_ms`、`err`，出口自动脱敏密码/SID/SignKey/ticket/Cookie。
-  - 修复上游误导性的系统 DNS 报错地址（如 Tailscale MagicDNS `[fd7a:115c:a1e0::53]:53`），并在回退 DNS 返回 `198.18.0.0/16` Fake-IP 时明确告警。
-  - 修复上游 `updateBestNodes` 在 300s 探测全失败时清空 `BestNodes` 的缺陷：保留上次可用节点并打印 `WARN`。
+## 安装
 
-完整上游差异见 [PATCHES.md](PATCHES.md)。
+从 [Releases](https://github.com/lyra-one/shtech-connect/releases) 下载对应平台的压缩包与 `SHA256SUMS.txt`：
 
----
+**macOS / Linux**
+
+```sh
+# 以 macOS Apple Silicon 为例
+tar -xzf shtech-connect-darwin-arm64.tar.gz
+install -m 0755 shtech-connect ~/.local/bin/shtech-connect
+shasum -a 256 -c <(grep darwin-arm64 SHA256SUMS.txt)
+```
+
+**Windows（PowerShell）**
+
+```powershell
+Expand-Archive shtech-connect-windows-amd64.zip -DestinationPath .\shtech-connect
+Get-FileHash shtech-connect-windows-amd64.zip -Algorithm SHA256
+# 与 SHA256SUMS.txt 中对应条目核对后，将 shtech-connect.exe 放入 PATH 或固定目录
+```
+
+**从源码构建**（需要 Go 1.25.6+）
+
+```sh
+git clone https://github.com/lyra-one/shtech-connect.git
+cd shtech-connect
+CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o shtech-connect ./cmd/shtech-connect
+```
 
 ## 快速开始
 
 ```sh
-# 1. 保存学号密码到系统凭据库（只需一次）
+# 1. 配置学校账号与密码（Windows DPAPI / macOS Keychain）
 shtech-connect login
 
-# 2. 启动 VPN（内置健康探测、断线自愈与代理策略管理）
+# 2. 启动 VPN（后台探测、断线自愈，默认代理策略 auto）
 shtech-connect start --proxy auto
 
-# 3. 检查状态与一键体检
+# 3. 查看隧道状态、节点与环境体检
 shtech-connect status
 shtech-connect doctor
 
-# 4. 查阅可追溯日志
+# 4. 查询日志或获取日志文件路径
 shtech-connect logs --level warn --tail 50
 shtech-connect logs --path
 
-# 5. 开机登录自启（免管理员权限）
+# 5. 开启当前用户登录自启（无需管理员权限）
 shtech-connect autostart on --proxy auto
 
-# 6. 优雅停止并自动恢复系统代理
+# 6. 停止服务并恢复先前的系统代理设置
 shtech-connect stop
 ```
 
-常用命令完整说明可随时运行 `shtech-connect help`。
+## 网络模式与 Clash 共存
 
----
+### 无 Clash 环境
 
-## 无 Clash 与有 Clash 的区别（重要）
+推荐默认配置（`--proxy auto`），无需手动维护任何分流规则：
 
-### 场景一：没有 Clash（零额外配置，开箱即用）
+1. 启动后自动将系统 HTTP 代理指向 `127.0.0.1:11081`，绕过列表为 `localhost;127.*;ids.shanghaitech.edu.cn;vpn.shanghaitech.edu.cn;<local>`。
+2. 遵循系统代理的浏览器（Chrome、Edge 等）会自动将请求送入 `shtech-connect`；Firefox 需确认启用「使用系统代理设置」。
+3. 客户端按 aTrust 服务端下发的资源清单（域名规则与 IP 段规则）自动分流：校内资源与已纳入清单的科研数据库走 VPN，其余流量直连。
+4. 执行 `shtech-connect stop` 或收到终止信号时自动还原原有系统代理。
 
-最省心的用法——**不需要写任何分流规则**：
-1. `shtech-connect start --proxy auto`（默认）会自动把系统 HTTP 代理指向 `127.0.0.1:11081`（已绕过 `localhost;127.*;ids.shanghaitech.edu.cn;vpn.shanghaitech.edu.cn;<local>`），并在 `stop` 时自动恢复原代理。
-2. Chrome / Edge 等浏览器直接跟随系统代理把请求交给 `shtech-connect`。
-3. `shtech-connect` 自动按上科大服务端下发的权威资源清单（实测含约 8 条域名 + 51 条 IP 段，**覆盖校园网及知网、Nature、Science、ScienceDirect、Wiley、IEEE、Springer、Web of Science 等常见科研期刊**）分流：命中清单走 `VPN`，其余普通网站自动 `DIRECT` 直连。
+### 与 Clash 共存（尤其是 TUN 模式）
 
-> 提示：若使用 Firefox，请在设置里确认勾选「使用系统代理设置」。若想即使检测到 Clash 也强制把系统代理指向 `127.0.0.1:11081`，使用 `--proxy global`。
+当 Clash TUN 接管系统默认路由与 DNS 时，两个代理工具作用于同一网络层，必须在边界上明确分流规则：
 
-### 场景二：同时使用 Clash（尤其是 TUN 模式）
-
-**为什么有 Clash 还需要额外规则？**
-坦诚说，这是一个**抽象泄漏（leaky abstraction）**——Clash TUN 工作在操作系统路由/虚拟网卡层，会拦截整机出站流量与 DNS：
-- 如果不把 `shtech-connect` 进程、`ids.shanghaitech.edu.cn`、`vpn.shanghaitech.edu.cn` 及网关网段设为 `DIRECT`，Clash TUN 可能把 VPN 握手流量或登录页面回环送进 `11080` 导致死锁。
-- 浏览器发起的校内域名/科研期刊流量同样由 Clash 接管，必须显式指向 `127.0.0.1:11080`（SOCKS5），`shtech-connect` 无法在自身进程内替另一个软件决定分流。
-- 出于边界与安全原则，`shtech-connect` **不会在启动时静默修改用户的 Clash 配置**。
-
-**我们提供了辅助子命令帮你一站式解决 Clash 配置：**
+- `shtech-connect` 进程、`ids.shanghaitech.edu.cn`、`vpn.shanghaitech.edu.cn` 及对应网关网段必须走 `DIRECT`，且认证域名需排除 `fake-ip`，避免握手回环或登录死锁。
+- 浏览器发起的校内请求由 Clash 接管，需通过规则转发至本地 `127.0.0.1:11080`（SOCKS5）。
+- 为避免越界修改其他软件配置，`shtech-connect` 不会在启动时静默改写 Clash 配置，而是提供显式辅助子命令：
 
 ```sh
-# 1. 检查 Clash 是否运行及 DIRECT 规则是否齐全
+# 检查 Clash 运行状态与必需的 DIRECT 规则
 shtech-connect clash status
 
-# 2. 预览（不改文件）或显式备份后自动创建/补丁 Clash Verge Rev 的 Script.js
+# 预览或安全应用 Clash Verge Rev 的全局扩展脚本（Script.js）
 shtech-connect clash apply --dry-run
 shtech-connect clash apply
 
-# 3. 如果你使用自定义 Script.js 或其他 Clash 客户端，打印完整可粘贴片段
-shtech-connect clash snippet
+# 输出适用于当前或指定系统的完整 Script.js 片段
+shtech-connect clash snippet --os darwin
 shtech-connect clash snippet --os windows
 ```
 
-`clash apply` 只会在用户显式执行时动作：
-- `Script.js` 不存在 → 自动写入最小完整配置；
-- 已包含旧版 `PROCESS-NAME,zju-connect,DIRECT` → 先生成带时间戳备份，再安全追加 `PROCESS-NAME,shtech-connect,DIRECT`（保留原有规则）；
-- 已是无关自定义脚本 → **拒绝覆盖**，并提示用 `clash snippet` 手动合并；
-- 操作写入 `events.jsonl` 留痕；完成后在 Clash Verge Rev 里**重启/刷新订阅**即可生效。
+`clash apply` 的行为约定：
 
-> **关于 Clash 下科研期刊规则的说明**：上科大服务端清单中仅包含少量显式域名（如 `library.shanghaitech.edu.cn`），大多数科研期刊是通过 **51 条 IP 段** 命中 VPN 的，因此仅靠 `export-clash-rules` 导出的域名列表并不代表全部期刊。如果需要在有 Clash 的电脑上完整访问科研期刊，可结合浏览器代理扩展将期刊域名指向 `127.0.0.1:11080`，或按需临时使用 `--proxy global`。
+- 目标 `Script.js` 不存在时创建最小可用脚本。
+- 检测到旧版 `PROCESS-NAME,zju-connect,DIRECT` 规则时，先生成带时间戳的备份文件，再安全追加 `PROCESS-NAME,shtech-connect,DIRECT`。
+- 检测到其他自定义脚本时拒绝覆盖，并提示通过 `clash snippet` 手动合并。
+- 所有变更写入 `events.jsonl` 审计；完成后需在 Clash Verge Rev 中刷新或重启使规则生效。
 
----
+> **关于学术资源规则导出**：服务端下发的 aTrust 清单同时包含域名条目与 IP 段条目，其中多数科研期刊站点通过 IP 段匹配。`export-clash-rules` 仅导出显式域名条目（生成 Clash `rule-provider` YAML），不能单独代表全部数据库资源；在有 Clash 的环境中，可结合代理规则、浏览器分流扩展或按需使用 `--proxy global`。
 
-## 日志位置与隐私说明
+### 系统代理策略（`--proxy`）
 
-| 系统 | 默认状态与日志目录 |
+| 策略 | 行为 |
 | --- | --- |
-| Windows | `%LOCALAPPDATA%\shtech-connect\events.jsonl` |
-| macOS | `~/Library/Application Support/shtech-connect/events.jsonl` |
-| Linux | `$XDG_STATE_HOME/shtech-connect/events.jsonl`（默认 `~/.local/state/shtech-connect/events.jsonl`） |
+| `auto`（默认） | 未检测到 Clash/mihomo 运行时自动启用系统 HTTP 代理 `127.0.0.1:11081`；检测到 Clash 时保持系统代理不变 |
+| `global` | 无论 Clash 是否运行，强制将系统 HTTP 代理指向 `127.0.0.1:11081`（客户端内部仍按服务端清单分流） |
+| `off` | 不修改系统代理，仅监听本地 `127.0.0.1:11080`（SOCKS5）与 `127.0.0.1:11081`（HTTP） |
 
-- 默认 `secondary_dns = 223.5.5.5`：仅在隧道内校内主 DNS 解析失败时作为直连公网回退使用。
-- 任何密码、SID、SignKey、Cookie、ticket、短信验证码均在日志出口自动脱敏，且绝不写入仓库或 Release。
+## 命令参考
 
----
+| 命令 | 说明 |
+| --- | --- |
+| `shtech-connect [start] [--proxy auto\|global\|off] [--debug] [--state-dir DIR]` | 启动 VPN、探测自愈并按策略管理系统代理 |
+| `shtech-connect status [--json] [--state-dir DIR]` | 实测 HTTP/SOCKS5 隧道，显示进程、节点、虚拟 IP、代理与 Clash 状态 |
+| `shtech-connect stop [--state-dir DIR]` | 通过本机令牌鉴权的控制接口优雅停止并还原系统代理 |
+| `shtech-connect doctor [--state-dir DIR]` | 逐项检查状态目录、凭据、网关、DNS、CAS 登录页、Clash 规则与隧道 |
+| `shtech-connect logs [--level warn] [--component node] [--since 1h] [--tail 50] [--json] [--path]` | 过滤查询 `events.jsonl`，或仅输出日志文件路径 |
+| `shtech-connect login [--state-dir DIR]` | 将学号与密码加密保存至系统凭据库 |
+| `shtech-connect logout [--state-dir DIR]` | 删除已保存的系统凭据 |
+| `shtech-connect autostart on\|off\|status [--proxy auto\|global\|off]` | 管理当前用户登录自启（macOS LaunchAgent / Windows `HKCU\...\Run`） |
+| `shtech-connect clash status\|snippet\|apply [--os darwin\|windows\|linux] [--dry-run]` | 检查、生成或安全更新 Clash Verge Rev 的 `Script.js` |
+| `shtech-connect export-clash-rules [--output FILE] [--state-dir DIR]` | 将缓存的服务端域名清单导出为 Clash `rule-provider` YAML |
+| `shtech-connect version` | 显示版本号、提交哈希与构建时间 |
+| `shtech-connect help` | 显示帮助信息 |
+
+## 配置、环境变量与日志路径
+
+**默认状态与日志目录**
+
+| 平台 | 路径 |
+| --- | --- |
+| Windows | `%LOCALAPPDATA%\shtech-connect\` |
+| macOS | `~/Library/Application Support/shtech-connect/` |
+| Linux | `$XDG_STATE_HOME/shtech-connect/`（默认 `~/.local/state/shtech-connect/`） |
+
+目录内主要文件：`events.jsonl`（结构化日志）、`config.json`（可选覆盖配置）、`client-data.json`（会话缓存，`0600`）、`runtime.json`（运行态与随机控制令牌，`0600`）、`prev-proxy.json`（系统代理备份）、`domains.json`（服务端域名缓存）。
+
+**环境变量**
+
+| 变量 | 用途 |
+| --- | --- |
+| `SHTECH_USERNAME` / `SHTECH_PASSWORD` | 覆盖系统凭据库提供 CAS 登录凭据（适合 Linux 或自动化环境） |
+| `SHTECH_CONNECT_STATE_DIR` | 覆盖默认状态与日志目录 |
+
+**可选 `config.json` 字段**
+
+```json
+{
+  "socks_bind": "127.0.0.1:11080",
+  "http_bind": "127.0.0.1:11081",
+  "secondary_dns": "223.5.5.5",
+  "gateway_fallback_ip": "59.78.171.240",
+  "probe_target": "10.19.29.162:22",
+  "node_refresh_seconds": 300,
+  "watch_interval_sec": 30,
+  "watch_max_fails": 2,
+  "relogin_cooldown_sec": 300,
+  "proxy_mode": "auto",
+  "debug": false
+}
+```
+
+## 隐私与安全
+
+- 日志出口自动脱敏 `password`、`SID`、`SignKey`、`DeviceID`、`ticket`、`Cookie`、`token`、`authorization`、`sms_code` 等敏感字段。
+- `secondary_dns`（默认 `223.5.5.5`）仅在隧道内校内主 DNS 解析失败时作为直连公网回退使用。
+- 会话缓存与本机控制令牌文件权限设为 `0600`，`runtime.json` 中的令牌不会在 `/status` HTTP 响应中回显。
+- 仓库与 Release 不包含任何账号、凭据或会话文件。
+
+## 与上游的差异
+
+本项目尽量保持上游 `Mythologyli/zju-connect v1.3.1` 目录结构不变，仅包含 6 处小型定向补丁，便于后续同步上游更新。详见 [PATCHES.md](PATCHES.md)。
 
 ## 开源协议
 
-基于上游 [`Mythologyli/zju-connect`](https://github.com/Mythologyli/zju-connect)，采用 **AGPL-3.0** 协议开源。
+遵循上游 [`Mythologyli/zju-connect`](https://github.com/Mythologyli/zju-connect) 的 **GNU Affero General Public License v3.0（AGPL-3.0）** 协议，完整文本见 [LICENSE](LICENSE)。
