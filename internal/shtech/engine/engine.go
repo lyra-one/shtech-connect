@@ -248,27 +248,27 @@ func (e *Engine) acquireCASCallback(ctx context.Context, traceID string) (string
 	creds, credErr := cred.Load(e.cfg.StateDir)
 	if credErr != nil {
 		if !term.IsTerminal(int(os.Stdin.Fd())) {
-			return "", errors.New("AUTH_NO_CREDENTIALS: no saved credentials (run 'shtech-connect login' or set SHTECH_USERNAME and SHTECH_PASSWORD)")
+			return "", errors.New("AUTH_NO_CREDENTIALS: 未保存登录凭据（请先运行 shtech-connect login 或设置环境变量 SHTECH_USERNAME / SHTECH_PASSWORD）")
 		}
-		e.logger.Warn("auth", "no_saved_credentials", "no saved credentials found; prompting for username and password", slog.String("trace_id", traceID))
+		e.logger.Warn("auth", "no_saved_credentials", "未检测到已保存凭据，正在提示输入学号与密码", slog.String("trace_id", traceID))
 		reader := bufio.NewReader(os.Stdin)
-		fmt.Print("ShanghaiTech username: ")
+		fmt.Print("上科大学号：")
 		username, readErr := reader.ReadString('\n')
 		if readErr != nil {
-			return "", fmt.Errorf("AUTH_NO_CREDENTIALS: read username: %w", readErr)
+			return "", fmt.Errorf("AUTH_NO_CREDENTIALS: 读取学号失败：%w", readErr)
 		}
 		username = strings.TrimSpace(username)
-		fmt.Print("ShanghaiTech password (hidden): ")
+		fmt.Print("上科大密码（输入不回显）：")
 		pwBytes, readErr := term.ReadPassword(int(os.Stdin.Fd()))
 		fmt.Println()
 		if readErr != nil {
-			return "", fmt.Errorf("AUTH_NO_CREDENTIALS: read password: %w", readErr)
+			return "", fmt.Errorf("AUTH_NO_CREDENTIALS: 读取密码失败：%w", readErr)
 		}
 		if username == "" || len(pwBytes) == 0 {
-			return "", errors.New("AUTH_NO_CREDENTIALS: empty username or password")
+			return "", errors.New("AUTH_NO_CREDENTIALS: 学号或密码为空")
 		}
 		creds = cred.Credentials{Username: username, Password: string(pwBytes), Source: "interactive"}
-		fmt.Print("Save credentials securely to OS keyring for automatic login? [Y/n]: ")
+		fmt.Print("是否安全保存至系统凭据库以便后续自动登录？[Y/n]：")
 		answer, _ := reader.ReadString('\n')
 		answer = strings.ToLower(strings.TrimSpace(answer))
 		if answer == "" || answer == "y" || answer == "yes" {

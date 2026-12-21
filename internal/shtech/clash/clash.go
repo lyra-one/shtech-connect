@@ -61,17 +61,17 @@ func InspectContent(binaryName, content, configPath string, running bool) Status
 	}
 	switch {
 	case !st.Running && st.ConfigPath == "":
-		st.Summary = "clash not detected"
+		st.Summary = "未检测到 Clash"
 	case !st.Running:
-		st.Summary = "clash installed but not running"
+		st.Summary = "已安装 Clash，但当前未运行"
 	case st.ConfigPath == "":
-		st.Summary = "clash running; generated config not found"
+		st.Summary = "Clash 正在运行，但未找到生效配置 clash-verge.yaml"
 	case st.HasProcessDir && st.HasAuthCIDR && st.HasVPNRule && st.HasIDSRule:
-		st.Summary = "clash running; DIRECT rules complete"
+		st.Summary = "Clash 正在运行，DIRECT 直连规则完整"
 	case !st.HasProcessDir && st.HasLegacyZJU && st.HasAuthCIDR && st.HasVPNRule && st.HasIDSRule:
-		st.Summary = fmt.Sprintf("clash running; missing PROCESS-NAME,%s,DIRECT (only legacy zju-connect rule found)", binaryName)
+		st.Summary = fmt.Sprintf("Clash 正在运行，缺少 PROCESS-NAME,%s,DIRECT（仅发现旧规则 zju-connect）", binaryName)
 	default:
-		st.Summary = "clash running; missing recommended DIRECT rules"
+		st.Summary = "Clash 正在运行，缺少推荐的 DIRECT 直连规则"
 	}
 	return st
 }

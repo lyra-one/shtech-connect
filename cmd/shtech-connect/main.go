@@ -65,51 +65,63 @@ func run(args []string) int {
 	case "export-clash-rules":
 		return cmdExportClashRules(args)
 	case "version", "-v", "--version":
-		fmt.Printf("shtech-connect %s (commit=%s built=%s)\n", version, commit, buildDate)
+		fmt.Printf("shtech-connect %s (提交=%s 构建=%s)\n", version, commit, buildDate)
 		return 0
 	case "help", "-h", "--help":
 		printUsage()
 		return 0
 	default:
-		fmt.Fprintf(os.Stderr, "Unknown command %q\n\n", cmd)
+		fmt.Fprintf(os.Stderr, "未知命令：%q\n\n", cmd)
 		printUsage()
 		return 2
 	}
 }
 
 func printUsage() {
-	fmt.Println(`shtech-connect - ShanghaiTech aTrust single-binary CLI (based on zju-connect v1.3.1)
+	fmt.Println(`shtech-connect - 上海科技大学 aTrust 单文件 CLI（基于 zju-connect v1.3.1）
 
-Usage:
+用法：
   shtech-connect [start] [--proxy auto|global|off] [--debug] [--state-dir DIR]
+      启动 VPN、自愈守护并按策略管理代理（默认：start --proxy auto）
   shtech-connect status [--json] [--state-dir DIR]
+      实测 HTTP/SOCKS5 隧道，查看进程、节点、虚拟 IP、代理与 Clash 状态
   shtech-connect stop [--state-dir DIR]
+      优雅停止后台实例，并自动恢复先前的系统代理设置
   shtech-connect doctor [--state-dir DIR]
+      一键体检网关、DNS、CAS 登录页、Clash 规则、凭据与日志
   shtech-connect logs [--level warn] [--component node] [--since 1h] [--tail 50] [--json] [--path]
+      查询结构化日志（events.jsonl），或仅打印日志文件路径
   shtech-connect login [--state-dir DIR]
+      将上科大学号与密码加密保存到系统凭据库（macOS Keychain / Windows DPAPI）
   shtech-connect logout [--state-dir DIR]
+      清除系统凭据库中保存的账号密码
   shtech-connect autostart on|off|status [--proxy auto|global|off]
+      管理开机登录自启（免管理员权限）
   shtech-connect export-clash-rules [--output FILE] [--state-dir DIR]
-  shtech-connect version`)
+      导出服务端下发的域名清单为 Clash rule-provider YAML
+  shtech-connect version
+      显示版本与构建信息
+  shtech-connect help
+      显示本帮助信息`)
 }
 
 func cmdStart(args []string) int {
 	fs := flag.NewFlagSet("start", flag.ContinueOnError)
-	proxyFlag := fs.String("proxy", "", "System proxy policy: auto, global, or off")
-	debugFlag := fs.Bool("debug", false, "Enable debug logging")
-	stateDir := fs.String("state-dir", "", "Override state directory")
+	proxyFlag := fs.String("proxy", "", "系统代理策略：auto / global / off")
+	debugFlag := fs.Bool("debug", false, "启用调试日志")
+	stateDir := fs.String("state-dir", "", "覆盖状态目录路径")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
 	cfg, err := config.Load(*stateDir)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "[ERR] load config: %v\n", err)
+		fmt.Fprintf(os.Stderr, "[ERR] 读取配置失败：%v\n", err)
 		return 1
 	}
 	if *proxyFlag != "" {
 		pm, err := config.ParseProxyMode(*proxyFlag)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "[ERR] %v\n", err)
+			fmt.Fprintf(os.Stderr, "[ERR] 代理模式无效：%v\n", err)
 			return 2
 		}
 		cfg.ProxyMode = pm
@@ -120,19 +132,19 @@ func cmdStart(args []string) int {
 
 	logger, err := obs.New(cfg.EventsLogFile(), os.Stdout, cfg.Debug)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "[ERR] init logger: %v\n", err)
+		fmt.Fprintf(os.Stderr, "[ERR] 初始化日志失败：%v\n", err)
 		return 1
 	}
 	defer logger.Close()
-	fmt.Printf("shtech-connect %s | log: %s (query: shtech-connect logs --level warn)\n", version, cfg.EventsLogFile())
+	fmt.Printf("shtech-connect %s | 日志文件：%s（查询：shtech-connect logs --level warn）\n", version, cfg.EventsLogFile())
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	eng := engine.New(cfg, logger, version)
 	if err := eng.Run(ctx); err != nil {
-		fmt.Fprintf(os.Stderr, "[ERR] %v\n", obs.Redact(err.Error()))
-		fmt.Fprintf(os.Stderr, "Traceable log: %s\n", cfg.EventsLogFile())
+		fmt.Fprintf(os.Stderr, "[ERR] 启动失败：%v\n", obs.Redact(err.Error()))
+		fmt.Fprintf(os.Stderr, "可追溯日志：%s\n", cfg.EventsLogFile())
 		return 1
 	}
 	return 0
@@ -140,14 +152,14 @@ func cmdStart(args []string) int {
 
 func cmdStatus(args []string) int {
 	fs := flag.NewFlagSet("status", flag.ContinueOnError)
-	asJSON := fs.Bool("json", false, "Output JSON")
-	stateDir := fs.String("state-dir", "", "Override state directory")
+	asJSON := fs.Bool("json", false, "以 JSON 格式输出")
+	stateDir := fs.String("state-dir", "", "覆盖状态目录路径")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
 	cfg, err := config.Load(*stateDir)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "[ERR] load config: %v\n", err)
+		fmt.Fprintf(os.Stderr, "[ERR] 读取配置失败：%v\n", err)
 		return 1
 	}
 	res := probe.ProbeBoth(cfg.HTTPBind, cfg.SocksBind, cfg.ProbeTarget, 5*time.Second)
@@ -180,41 +192,49 @@ func cmdStatus(args []string) int {
 		return 1
 	}
 
-	fmt.Printf("Probe overall : %s (ok=%t)\n", res.Code, res.OK)
-	fmt.Printf("  HTTP   %-16s %s (%dms)\n", cfg.HTTPBind, res.HTTP.Code, res.HTTP.LatencyMS)
-	fmt.Printf("  SOCKS5 %-16s %s (%dms)\n", cfg.SocksBind, res.SOCKS5.Code, res.SOCKS5.LatencyMS)
+	okText := "异常"
+	if res.OK {
+		okText = "正常"
+	}
+	fmt.Printf("隧道总览      ：%s（%s）\n", res.Code, okText)
+	fmt.Printf("  HTTP   %-16s %s（%dms）\n", cfg.HTTPBind, res.HTTP.Code, res.HTTP.LatencyMS)
+	fmt.Printf("  SOCKS5 %-16s %s（%dms）\n", cfg.SocksBind, res.SOCKS5.Code, res.SOCKS5.LatencyMS)
 	if liveInfo != nil {
-		fmt.Printf("Daemon        : pid=%d state=%s version=%s\n", liveInfo.PID, liveInfo.State, liveInfo.Version)
-		fmt.Printf("  Executable  : %s\n", liveInfo.Executable)
-		fmt.Printf("  Proxy mode  : %s | Virtual IP: %s\n", liveInfo.ProxyMode, liveInfo.VirtualIP)
+		fmt.Printf("运行实例      ：PID=%d 状态=%s 版本=%s\n", liveInfo.PID, liveInfo.State, liveInfo.Version)
+		fmt.Printf("  程序路径    ：%s\n", liveInfo.Executable)
+		fmt.Printf("  代理模式    ：%s | 虚拟 IP：%s\n", liveInfo.ProxyMode, liveInfo.VirtualIP)
 		if liveInfo.Nodes != nil {
 			major := liveInfo.Nodes.BestNodes[liveInfo.Nodes.MajorGroup]
 			if major != "" {
-				fmt.Printf("  Major node  : %s (probed=%s)\n", major, liveInfo.Nodes.LastProbeAt.Format("15:04:05"))
+				fmt.Printf("  主节点      ：%s（探测时间=%s）\n", major, liveInfo.Nodes.LastProbeAt.Format("15:04:05"))
 			} else if len(liveInfo.Nodes.BestNodes) > 0 {
 				var pairs []string
 				for g, n := range liveInfo.Nodes.BestNodes {
 					pairs = append(pairs, g+"="+n)
 				}
-				fmt.Printf("  Active nodes: %s (probed=%s)\n", strings.Join(pairs, ", "), liveInfo.Nodes.LastProbeAt.Format("15:04:05"))
+				fmt.Printf("  当前节点    ：%s（探测时间=%s）\n", strings.Join(pairs, ", "), liveInfo.Nodes.LastProbeAt.Format("15:04:05"))
 			} else {
-				fmt.Printf("  Active nodes: none (probed=%s)\n", liveInfo.Nodes.LastProbeAt.Format("15:04:05"))
+				fmt.Printf("  当前节点    ：无（探测时间=%s）\n", liveInfo.Nodes.LastProbeAt.Format("15:04:05"))
 			}
 			for g, kept := range liveInfo.Nodes.Retained {
 				if kept {
-					fmt.Printf("  [WARN] Node group %s is retaining stale node due to probe failure\n", g)
+					fmt.Printf("  [WARN] 节点组 %s 探测失败，正在保留上次可用节点\n", g)
 				}
 			}
 		}
 		if liveInfo.LastError != "" {
-			fmt.Printf("  Last error  : %s (%s)\n", liveInfo.LastError, liveInfo.LastErrorAt.Format(time.RFC3339))
+			fmt.Printf("  最近异常    ：%s（%s）\n", liveInfo.LastError, liveInfo.LastErrorAt.Format(time.RFC3339))
 		}
 	} else {
-		fmt.Println("Daemon        : not running (no active runtime.json)")
+		fmt.Println("运行实例      ：未运行（未找到有效 runtime.json）")
 	}
-	fmt.Printf("System proxy  : enabled=%t server=%q\n", sp.Enabled, sp.Server)
-	fmt.Printf("Clash         : %s\n", cs.Summary)
-	fmt.Printf("Events log    : %s\n", cfg.EventsLogFile())
+	proxyEnabled := "否"
+	if sp.Enabled {
+		proxyEnabled = "是"
+	}
+	fmt.Printf("系统代理      ：已启用=%s 地址=%q\n", proxyEnabled, sp.Server)
+	fmt.Printf("Clash 状态    ：%s\n", cs.Summary)
+	fmt.Printf("日志路径      ：%s\n", cfg.EventsLogFile())
 	if res.OK {
 		return 0
 	}
@@ -223,99 +243,103 @@ func cmdStatus(args []string) int {
 
 func cmdStop(args []string) int {
 	fs := flag.NewFlagSet("stop", flag.ContinueOnError)
-	stateDir := fs.String("state-dir", "", "Override state directory")
+	stateDir := fs.String("state-dir", "", "覆盖状态目录路径")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
 	cfg, err := config.Load(*stateDir)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "[ERR] load config: %v\n", err)
+		fmt.Fprintf(os.Stderr, "[ERR] 读取配置失败：%v\n", err)
 		return 1
 	}
 	info, err := runtime.ReadInfo(cfg.RuntimeFile())
 	if err != nil {
 		if restored, rerr := sysproxy.Restore(cfg.PrevProxyFile()); rerr == nil && restored {
-			fmt.Println("Restored previous system proxy state.")
+			fmt.Println("已恢复先前的系统代理设置。")
 		}
-		fmt.Println("No running shtech-connect instance found.")
+		fmt.Println("未发现正在运行的 shtech-connect 实例。")
 		return 0
 	}
 	if err := runtime.RequestShutdown(info); err != nil {
-		fmt.Fprintf(os.Stderr, "[WARN] control shutdown failed (%v); stale runtime.json may remain\n", err)
+		fmt.Fprintf(os.Stderr, "[WARN] 停止请求失败（%v），可能残留过期的 runtime.json\n", err)
 		return 1
 	}
-	fmt.Printf("Shutdown requested for PID %d.\n", info.PID)
+	fmt.Printf("已向 PID %d 发送优雅停止请求。\n", info.PID)
 	return 0
 }
 
 func cmdDoctor(args []string) int {
 	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
-	stateDir := fs.String("state-dir", "", "Override state directory")
+	stateDir := fs.String("state-dir", "", "覆盖状态目录路径")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
 	cfg, err := config.Load(*stateDir)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "[FAIL] config: %v\n", err)
+		fmt.Fprintf(os.Stderr, "[FAIL] 配置：%v\n", err)
 		return 1
 	}
 	failures := 0
 	report := func(status, name, detail string) {
-		fmt.Printf("[%-4s] %-18s %s\n", status, name, detail)
+		fmt.Printf("[%-4s] %-14s %s\n", status, name, detail)
 		if status == "FAIL" {
 			failures++
 		}
 	}
 
-	report("PASS", "state_dir", cfg.StateDir)
+	report("PASS", "状态目录", cfg.StateDir)
 	if c, err := cred.Load(cfg.StateDir); err == nil {
-		report("PASS", "credentials", "configured via "+c.Source)
+		report("PASS", "登录凭据", "已配置（来源："+c.Source+"）")
 	} else {
-		report("WARN", "credentials", "not saved yet (run 'shtech-connect login')")
+		report("WARN", "登录凭据", "尚未保存（请运行 shtech-connect login）")
 	}
 
 	checkTCP := func(name, addr string) {
 		start := time.Now()
 		conn, err := net.DialTimeout("tcp", addr, 4*time.Second)
 		if err != nil {
-			report("FAIL", name, fmt.Sprintf("%s unreachable: %v", addr, err))
+			report("FAIL", name, fmt.Sprintf("%s 不可达：%v", addr, err))
 			return
 		}
 		_ = conn.Close()
-		report("PASS", name, fmt.Sprintf("%s reachable (%dms)", addr, time.Since(start).Milliseconds()))
+		report("PASS", name, fmt.Sprintf("%s 可达（%dms）", addr, time.Since(start).Milliseconds()))
 	}
-	checkTCP("vpn_gateway_ip", net.JoinHostPort(cfg.GatewayFallbackIP, "443"))
-	checkTCP("fallback_dns", net.JoinHostPort(cfg.SecondaryDNS, "53"))
+	checkTCP("VPN 网关 IP", net.JoinHostPort(cfg.GatewayFallbackIP, "443"))
+	checkTCP("回退公网 DNS", net.JoinHostPort(cfg.SecondaryDNS, "53"))
 
 	client := &http.Client{Timeout: 4 * time.Second, Transport: &http.Transport{Proxy: nil}}
 	if resp, err := client.Get(cas.BaseURL + "/authserver/login"); err != nil {
-		report("WARN", "ids_cas", fmt.Sprintf("direct check failed: %v", err))
+		report("WARN", "CAS 登录页", fmt.Sprintf("直连探测失败：%v", err))
 	} else {
 		_ = resp.Body.Close()
-		report("PASS", "ids_cas", fmt.Sprintf("HTTP %d", resp.StatusCode))
+		report("PASS", "CAS 登录页", fmt.Sprintf("HTTP %d", resp.StatusCode))
 	}
 
 	exe, _ := os.Executable()
 	cs := clash.Inspect(filepath.Base(exe))
-	if cs.Running && (!cs.HasAuthCIDR || !cs.HasVPNRule || !cs.HasIDSRule) {
-		report("WARN", "clash", cs.Summary)
+	if cs.Running && (!cs.HasProcessDir || !cs.HasAuthCIDR || !cs.HasVPNRule || !cs.HasIDSRule) {
+		report("WARN", "Clash 规则", cs.Summary)
 	} else {
-		report("PASS", "clash", cs.Summary)
+		report("PASS", "Clash 规则", cs.Summary)
 	}
 
 	if sp, err := sysproxy.Current(); err == nil {
-		report("PASS", "system_proxy", fmt.Sprintf("enabled=%t server=%q", sp.Enabled, sp.Server))
+		enabled := "否"
+		if sp.Enabled {
+			enabled = "是"
+		}
+		report("PASS", "系统代理", fmt.Sprintf("已启用=%s 地址=%q", enabled, sp.Server))
 	}
 	res := probe.ProbeBoth(cfg.HTTPBind, cfg.SocksBind, cfg.ProbeTarget, 4*time.Second)
 	if res.OK {
-		report("PASS", "tunnel_probe", fmt.Sprintf("HTTP %dms / SOCKS5 %dms", res.HTTP.LatencyMS, res.SOCKS5.LatencyMS))
+		report("PASS", "隧道探测", fmt.Sprintf("HTTP %dms / SOCKS5 %dms", res.HTTP.LatencyMS, res.SOCKS5.LatencyMS))
 	} else {
-		report("WARN", "tunnel_probe", fmt.Sprintf("%s (http=%s socks5=%s)", res.Code, res.HTTP.Message, res.SOCKS5.Message))
+		report("WARN", "隧道探测", fmt.Sprintf("%s（HTTP=%s，SOCKS5=%s）", res.Code, res.HTTP.Message, res.SOCKS5.Message))
 	}
 	if _, err := os.Stat(cfg.EventsLogFile()); err == nil {
-		report("PASS", "events_log", cfg.EventsLogFile())
+		report("PASS", "日志文件", cfg.EventsLogFile())
 	} else {
-		report("WARN", "events_log", "no events logged yet")
+		report("WARN", "日志文件", "暂无日志（"+cfg.EventsLogFile()+"）")
 	}
 	if failures > 0 {
 		return 1
@@ -325,19 +349,19 @@ func cmdDoctor(args []string) int {
 
 func cmdLogs(args []string) int {
 	fs := flag.NewFlagSet("logs", flag.ContinueOnError)
-	level := fs.String("level", "", "Minimum level (dbg|info|warn|err)")
-	component := fs.String("component", "", "Filter component (cas|dns|node|probe|proxy|clash|engine|socks5|http|keepalive)")
-	sinceStr := fs.String("since", "", "Time window (e.g. 30m, 2h)")
-	tail := fs.Int("tail", 50, "Show last N matching events")
-	asJSON := fs.Bool("json", false, "Output raw JSON lines")
-	printPath := fs.Bool("path", false, "Print events.jsonl path and exit")
-	stateDir := fs.String("state-dir", "", "Override state directory")
+	level := fs.String("level", "", "最低日志级别（dbg / info / warn / err）")
+	component := fs.String("component", "", "按组件过滤（cas/dns/node/probe/proxy/clash/engine/socks5/http/keepalive）")
+	sinceStr := fs.String("since", "", "时间窗口（例如 30m、2h）")
+	tail := fs.Int("tail", 50, "仅显示最近 N 条")
+	asJSON := fs.Bool("json", false, "输出原始 JSON Lines")
+	printPath := fs.Bool("path", false, "仅打印 events.jsonl 文件路径并退出")
+	stateDir := fs.String("state-dir", "", "覆盖状态目录路径")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
 	cfg, err := config.Load(*stateDir)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "[ERR] load config: %v\n", err)
+		fmt.Fprintf(os.Stderr, "[ERR] 读取配置失败：%v\n", err)
 		return 1
 	}
 	if *printPath {
@@ -348,7 +372,7 @@ func cmdLogs(args []string) int {
 	if *sinceStr != "" {
 		d, err := time.ParseDuration(*sinceStr)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "[ERR] invalid --since %q: %v\n", *sinceStr, err)
+			fmt.Fprintf(os.Stderr, "[ERR] --since 参数无效 %q：%v\n", *sinceStr, err)
 			return 2
 		}
 		since = d
@@ -360,7 +384,7 @@ func cmdLogs(args []string) int {
 		Tail:      *tail,
 	})
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "[ERR] read logs: %v\n", err)
+		fmt.Fprintf(os.Stderr, "[ERR] 读取日志失败：%v\n", err)
 		return 1
 	}
 	for _, ev := range events {
@@ -371,10 +395,10 @@ func cmdLogs(args []string) int {
 		}
 		extra := ""
 		if ev.Err != "" {
-			extra += fmt.Sprintf(" err=%q", ev.Err)
+			extra += fmt.Sprintf(" 错误=%q", ev.Err)
 		}
 		if ev.DurationMS != nil {
-			extra += fmt.Sprintf(" dur=%dms", *ev.DurationMS)
+			extra += fmt.Sprintf(" 耗时=%dms", *ev.DurationMS)
 		}
 		if ev.TraceID != "" {
 			extra += fmt.Sprintf(" trace=%s", ev.TraceID)
@@ -386,70 +410,70 @@ func cmdLogs(args []string) int {
 
 func cmdLogin(args []string) int {
 	fs := flag.NewFlagSet("login", flag.ContinueOnError)
-	stateDir := fs.String("state-dir", "", "Override state directory")
+	stateDir := fs.String("state-dir", "", "覆盖状态目录路径")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
 	cfg, err := config.Load(*stateDir)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "[ERR] load config: %v\n", err)
+		fmt.Fprintf(os.Stderr, "[ERR] 读取配置失败：%v\n", err)
 		return 1
 	}
 	reader := bufio.NewReader(os.Stdin)
-	fmt.Print("ShanghaiTech username: ")
+	fmt.Print("上科大学号：")
 	username, err := reader.ReadString('\n')
 	if err != nil {
 		return 1
 	}
 	username = strings.TrimSpace(username)
-	fmt.Print("ShanghaiTech password (hidden): ")
+	fmt.Print("上科大密码（输入不回显）：")
 	pwBytes, err := term.ReadPassword(int(os.Stdin.Fd()))
 	fmt.Println()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "[ERR] read password: %v\n", err)
+		fmt.Fprintf(os.Stderr, "[ERR] 读取密码失败：%v\n", err)
 		return 1
 	}
 	location, err := cred.Save(cfg.StateDir, username, string(pwBytes))
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "[ERR] save credentials: %v\n", err)
+		fmt.Fprintf(os.Stderr, "[ERR] 保存凭据失败：%v\n", err)
 		return 1
 	}
-	fmt.Printf("Saved credentials securely (%s).\n", location)
+	fmt.Printf("凭据已安全保存至：%s\n", location)
 	return 0
 }
 
 func cmdLogout(args []string) int {
 	fs := flag.NewFlagSet("logout", flag.ContinueOnError)
-	stateDir := fs.String("state-dir", "", "Override state directory")
+	stateDir := fs.String("state-dir", "", "覆盖状态目录路径")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
 	cfg, err := config.Load(*stateDir)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "[ERR] load config: %v\n", err)
+		fmt.Fprintf(os.Stderr, "[ERR] 读取配置失败：%v\n", err)
 		return 1
 	}
 	removed, err := cred.Delete(cfg.StateDir)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "[ERR] delete credentials: %v\n", err)
+		fmt.Fprintf(os.Stderr, "[ERR] 清除凭据失败：%v\n", err)
 		return 1
 	}
 	if removed {
-		fmt.Println("Deleted saved credentials.")
+		fmt.Println("已清除保存的登录凭据。")
 	} else {
-		fmt.Println("No saved credentials found.")
+		fmt.Println("未发现保存的登录凭据。")
 	}
 	return 0
 }
 
 func cmdAutostart(args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "Usage: shtech-connect autostart on|off|status [--proxy auto|global|off]")
+		fmt.Fprintln(os.Stderr, "用法：shtech-connect autostart on|off|status [--proxy auto|global|off]")
 		return 2
 	}
 	action := args[0]
 	fs := flag.NewFlagSet("autostart", flag.ContinueOnError)
-	proxyFlag := fs.String("proxy", "auto", "System proxy mode for autostart: auto, global, or off")
+	proxyFlag := fs.String("proxy", "auto", "开机自启的代理策略：auto / global / off")
 	if err := fs.Parse(args[1:]); err != nil {
 		return 2
 	}
@@ -462,62 +486,66 @@ func cmdAutostart(args []string) int {
 		}
 		exe, err := os.Executable()
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "[ERR] locate executable: %v\n", err)
+			fmt.Fprintf(os.Stderr, "[ERR] 获取可执行文件路径失败：%v\n", err)
 			return 1
 		}
 		st, err := autostart.Enable(exe, pm)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "[ERR] enable autostart: %v\n", err)
+			fmt.Fprintf(os.Stderr, "[ERR] 开启开机自启失败：%v\n", err)
 			return 1
 		}
-		fmt.Printf("Autostart enabled: %s (%s)\n", st.Target, st.Command)
+		fmt.Printf("已开启开机自启：%s（%s）\n", st.Target, st.Command)
 		return 0
 	case "off":
 		removed, err := autostart.Disable()
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "[ERR] disable autostart: %v\n", err)
+			fmt.Fprintf(os.Stderr, "[ERR] 关闭开机自启失败：%v\n", err)
 			return 1
 		}
 		if removed {
-			fmt.Println("Autostart disabled.")
+			fmt.Println("已关闭开机自启。")
 		} else {
-			fmt.Println("Autostart was not enabled.")
+			fmt.Println("当前未开启开机自启。")
 		}
 		return 0
 	case "status":
 		st, err := autostart.GetStatus()
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "[ERR] autostart status: %v\n", err)
+			fmt.Fprintf(os.Stderr, "[ERR] 查询开机自启状态失败：%v\n", err)
 			return 1
 		}
-		fmt.Printf("Autostart enabled=%t target=%s command=%s\n", st.Enabled, st.Target, st.Command)
+		enabled := "否"
+		if st.Enabled {
+			enabled = "是"
+		}
+		fmt.Printf("开机自启：已启用=%s 目标=%s 命令=%s\n", enabled, st.Target, st.Command)
 		return 0
 	default:
-		fmt.Fprintf(os.Stderr, "Unknown autostart action %q (want on, off, or status)\n", action)
+		fmt.Fprintf(os.Stderr, "未知 autostart 操作 %q（可选：on / off / status）\n", action)
 		return 2
 	}
 }
 
 func cmdExportClashRules(args []string) int {
 	fs := flag.NewFlagSet("export-clash-rules", flag.ContinueOnError)
-	output := fs.String("output", "", "Write YAML to file (stdout if omitted)")
-	stateDir := fs.String("state-dir", "", "Override state directory")
+	output := fs.String("output", "", "输出 YAML 文件路径（省略则打印到标准输出）")
+	stateDir := fs.String("state-dir", "", "覆盖状态目录路径")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
 	cfg, err := config.Load(*stateDir)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "[ERR] load config: %v\n", err)
+		fmt.Fprintf(os.Stderr, "[ERR] 读取配置失败：%v\n", err)
 		return 1
 	}
 	raw, err := os.ReadFile(engine.DomainsCacheFile(cfg.StateDir))
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "[ERR] no cached domains list yet (%s); start shtech-connect once first.\n", engine.DomainsCacheFile(cfg.StateDir))
+		fmt.Fprintf(os.Stderr, "[ERR] 尚无缓存的域名列表（%s）；请先启动一次 shtech-connect。\n", engine.DomainsCacheFile(cfg.StateDir))
 		return 1
 	}
 	var domains []string
 	if err := json.Unmarshal(raw, &domains); err != nil {
-		fmt.Fprintf(os.Stderr, "[ERR] parse domains cache: %v\n", err)
+		fmt.Fprintf(os.Stderr, "[ERR] 解析域名缓存失败：%v\n", err)
 		return 1
 	}
 	yamlOut := clash.ExportRuleProvider(domains)
@@ -526,9 +554,9 @@ func cmdExportClashRules(args []string) int {
 		return 0
 	}
 	if err := os.WriteFile(*output, []byte(yamlOut), 0o644); err != nil {
-		fmt.Fprintf(os.Stderr, "[ERR] write %s: %v\n", *output, err)
+		fmt.Fprintf(os.Stderr, "[ERR] 写入 %s 失败：%v\n", *output, err)
 		return 1
 	}
-	fmt.Printf("Exported %d domains to %s\n", len(domains), *output)
+	fmt.Printf("已导出 %d 条域名至 %s\n", len(domains), *output)
 	return 0
 }

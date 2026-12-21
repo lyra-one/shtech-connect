@@ -37,7 +37,7 @@ func TestInspectContentStrictProcessName(t *testing.T) {
 	if !st.HasLegacyZJU {
 		t.Fatal("expected HasLegacyZJU=true")
 	}
-	if !strings.Contains(st.Summary, "legacy zju-connect") {
+	if !strings.Contains(st.Summary, "旧规则 zju-connect") {
 		t.Fatalf("unexpected summary: %q", st.Summary)
 	}
 }
