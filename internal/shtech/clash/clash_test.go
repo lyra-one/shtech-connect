@@ -41,3 +41,40 @@ func TestInspectContentStrictProcessName(t *testing.T) {
 		t.Fatalf("unexpected summary: %q", st.Summary)
 	}
 }
+
+func TestRenderScriptTargetsOS(t *testing.T) {
+	mac := RenderScript("darwin", "127.0.0.1:11080")
+	if !strings.Contains(mac, `"PROCESS-NAME,shtech-connect,DIRECT"`) || !strings.Contains(mac, `"dhcp://en0"`) {
+		t.Fatalf("unexpected darwin script:\n%s", mac)
+	}
+	win := RenderScript("windows", "127.0.0.1:11080")
+	if !strings.Contains(win, `"PROCESS-NAME,shtech-connect.exe,DIRECT"`) || !strings.Contains(win, `"dhcp://system"`) {
+		t.Fatalf("unexpected windows script:\n%s", win)
+	}
+}
+
+func TestPatchOrCreateScriptSafety(t *testing.T) {
+	created, changed, action, err := PatchOrCreateScript("", "darwin", "127.0.0.1:11080")
+	if err != nil || !changed || action != "create" || !strings.Contains(created, `"PROCESS-NAME,shtech-connect,DIRECT"`) {
+		t.Fatalf("create failed: changed=%v action=%q err=%v", changed, action, err)
+	}
+
+	_, changed, action, err = PatchOrCreateScript(created, "darwin", "127.0.0.1:11080")
+	if err != nil || changed || action != "already_configured" {
+		t.Fatalf("idempotent check failed: changed=%v action=%q err=%v", changed, action, err)
+	}
+
+	legacy := "function main(config) {\n  config.rules = [\n    \"PROCESS-NAME,zju-connect,DIRECT\",\n    ...config.rules\n  ];\n  return config;\n}\n"
+	patched, changed, action, err := PatchOrCreateScript(legacy, "darwin", "127.0.0.1:11080")
+	if err != nil || !changed || action != "patch_legacy" {
+		t.Fatalf("legacy patch failed: changed=%v action=%q err=%v", changed, action, err)
+	}
+	if !strings.Contains(patched, `"PROCESS-NAME,zju-connect,DIRECT"`) || !strings.Contains(patched, `"PROCESS-NAME,shtech-connect,DIRECT"`) {
+		t.Fatalf("expected both rules in patched script:\n%s", patched)
+	}
+
+	custom := "function main(config) { return config; }\n"
+	if _, _, _, err := PatchOrCreateScript(custom, "darwin", "127.0.0.1:11080"); err == nil {
+		t.Fatal("expected custom script without legacy anchor to be refused safely")
+	}
+}

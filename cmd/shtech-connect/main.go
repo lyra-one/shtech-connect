@@ -62,6 +62,8 @@ func run(args []string) int {
 		return cmdLogout(args)
 	case "autostart":
 		return cmdAutostart(args)
+	case "clash":
+		return cmdClash(args)
 	case "export-clash-rules":
 		return cmdExportClashRules(args)
 	case "version", "-v", "--version":
@@ -97,6 +99,8 @@ func printUsage() {
       清除系统凭据库中保存的账号密码
   shtech-connect autostart on|off|status [--proxy auto|global|off]
       管理开机登录自启（免管理员权限）
+  shtech-connect clash status|snippet|apply [--os darwin|windows|linux] [--dry-run]
+      检测 Clash 规则、输出最小 Script.js 片段，或安全备份后写入/补丁 Script.js
   shtech-connect export-clash-rules [--output FILE] [--state-dir DIR]
       导出服务端下发的域名清单为 Clash rule-provider YAML
   shtech-connect version
@@ -318,7 +322,7 @@ func cmdDoctor(args []string) int {
 	exe, _ := os.Executable()
 	cs := clash.Inspect(filepath.Base(exe))
 	if cs.Running && (!cs.HasProcessDir || !cs.HasAuthCIDR || !cs.HasVPNRule || !cs.HasIDSRule) {
-		report("WARN", "Clash 规则", cs.Summary)
+		report("WARN", "Clash 规则", cs.Summary+"（修复：shtech-connect clash apply 或 shtech-connect clash snippet）")
 	} else {
 		report("PASS", "Clash 规则", cs.Summary)
 	}
@@ -522,6 +526,113 @@ func cmdAutostart(args []string) int {
 		return 0
 	default:
 		fmt.Fprintf(os.Stderr, "未知 autostart 操作 %q（可选：on / off / status）\n", action)
+		return 2
+	}
+}
+
+func cmdClash(args []string) int {
+	action := "status"
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		action = args[0]
+		args = args[1:]
+	}
+	fs := flag.NewFlagSet("clash", flag.ContinueOnError)
+	targetOS := fs.String("os", "", "生成规则目标系统：darwin / windows / linux（默认当前系统）")
+	dryRun := fs.Bool("dry-run", false, "仅预览将进行的变更，不写入文件")
+	stateDir := fs.String("state-dir", "", "覆盖状态目录路径")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	cfg, err := config.Load(*stateDir)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[ERR] 读取配置失败：%v\n", err)
+		return 1
+	}
+	exe, _ := os.Executable()
+
+	switch action {
+	case "status":
+		cs := clash.Inspect(filepath.Base(exe))
+		fmt.Printf("Clash 状态    ：%s\n", cs.Summary)
+		if cs.ConfigPath != "" {
+			fmt.Printf("  生效配置    ：%s\n", cs.ConfigPath)
+		}
+		fmt.Printf("  PROCESS-NAME：%v | ids=%v | vpn=%v | 59.78.171.0/24=%v\n",
+			cs.HasProcessDir, cs.HasIDSRule, cs.HasVPNRule, cs.HasAuthCIDR)
+		if cs.Running && (!cs.HasProcessDir || !cs.HasAuthCIDR || !cs.HasVPNRule || !cs.HasIDSRule) {
+			fmt.Println("修复建议      ：运行 'shtech-connect clash apply'（安全备份后自动补齐），或 'shtech-connect clash snippet' 手动粘贴。")
+			return 1
+		}
+		return 0
+	case "snippet":
+		fmt.Print(clash.RenderScript(*targetOS, cfg.SocksBind))
+		return 0
+	case "apply":
+		candidates := clash.ScriptCandidates()
+		if len(candidates) == 0 {
+			fmt.Fprintln(os.Stderr, "[ERR] 无法定位 Clash Verge Rev profiles 目录；请运行 'shtech-connect clash snippet' 手动配置。")
+			return 1
+		}
+		targetPath := candidates[0]
+		for _, p := range candidates {
+			if _, err := os.Stat(p); err == nil {
+				targetPath = p
+				break
+			}
+		}
+		existingBytes, err := os.ReadFile(targetPath)
+		existing := ""
+		if err == nil {
+			existing = string(existingBytes)
+		} else if !os.IsNotExist(err) {
+			fmt.Fprintf(os.Stderr, "[ERR] 读取 %s 失败：%v\n", targetPath, err)
+			return 1
+		}
+		updated, changed, mode, err := clash.PatchOrCreateScript(existing, *targetOS, cfg.SocksBind)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "[ERR] %v\n", err)
+			return 1
+		}
+		if !changed {
+			fmt.Printf("无需修改：%s 已包含 shtech-connect 的 DIRECT 规则。\n", targetPath)
+			return 0
+		}
+		if *dryRun {
+			fmt.Printf("[dry-run] 目标文件：%s（操作：%s）\n", targetPath, mode)
+			fmt.Println("--- 拟写入内容 ---")
+			fmt.Print(updated)
+			return 0
+		}
+		if err := os.MkdirAll(filepath.Dir(targetPath), 0o755); err != nil {
+			fmt.Fprintf(os.Stderr, "[ERR] 创建目录失败：%v\n", err)
+			return 1
+		}
+		backupPath := ""
+		if existing != "" {
+			backupPath = fmt.Sprintf("%s.bak-%s", targetPath, time.Now().Format("20060102-150405"))
+			if err := os.WriteFile(backupPath, existingBytes, 0o644); err != nil {
+				fmt.Fprintf(os.Stderr, "[ERR] 备份 %s 失败：%v\n", backupPath, err)
+				return 1
+			}
+		}
+		if err := os.WriteFile(targetPath, []byte(updated), 0o644); err != nil {
+			fmt.Fprintf(os.Stderr, "[ERR] 写入 %s 失败：%v\n", targetPath, err)
+			return 1
+		}
+		logger, lerr := obs.New(cfg.EventsLogFile(), nil, false)
+		if lerr == nil {
+			logger.Info("clash", "script_applied",
+				fmt.Sprintf("已通过 clash apply 更新 Script.js（action=%s path=%s backup=%s）", mode, targetPath, backupPath))
+			_ = logger.Close()
+		}
+		fmt.Printf("已更新：%s（操作：%s）\n", targetPath, mode)
+		if backupPath != "" {
+			fmt.Printf("原文件备份：%s\n", backupPath)
+		}
+		fmt.Println("下一步：请在 Clash Verge Rev 中重启或刷新订阅，使规则生效到 clash-verge.yaml。")
+		return 0
+	default:
+		fmt.Fprintf(os.Stderr, "未知 clash 操作 %q（可选：status / snippet / apply）\n", action)
 		return 2
 	}
 }

@@ -88,6 +88,140 @@ func Inspect(binaryName string) Status {
 	return InspectContent(binaryName, "", "", running)
 }
 
+func ScriptCandidates() []string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return nil
+	}
+	switch runtime.GOOS {
+	case "windows":
+		var out []string
+		if appdata := os.Getenv("APPDATA"); appdata != "" {
+			out = append(out, filepath.Join(appdata, "io.github.clash-verge-rev.clash-verge-rev", "profiles", "Script.js"))
+		}
+		out = append(out, filepath.Join(home, ".config", "clash-verge", "profiles", "Script.js"))
+		return out
+	case "darwin":
+		return []string{
+			filepath.Join(home, "Library", "Application Support", "io.github.clash-verge-rev.clash-verge-rev", "profiles", "Script.js"),
+		}
+	default:
+		return []string{
+			filepath.Join(home, ".config", "io.github.clash-verge-rev.clash-verge-rev", "profiles", "Script.js"),
+			filepath.Join(home, ".config", "clash-verge", "profiles", "Script.js"),
+		}
+	}
+}
+
+func RenderScript(targetOS, socksAddr string) string {
+	if targetOS == "" {
+		targetOS = runtime.GOOS
+	}
+	host, port := "127.0.0.1", "11080"
+	if h, p, ok := strings.Cut(socksAddr, ":"); ok && h != "" && p != "" {
+		host, port = h, p
+	}
+	procName := "shtech-connect"
+	idsDNS := "dhcp://en0"
+	dnsNote := "自动读取 Wi-Fi(en0) DHCP DNS：校内拿 10.15.44.192，校外拿公网 119.78.254.19"
+	if targetOS == "windows" {
+		procName = "shtech-connect.exe"
+		idsDNS = "dhcp://system"
+		dnsNote = "自动跟随物理网卡 DHCP DNS；若不生效可改为 dhcp://WLAN 或 dhcp://Ethernet（网卡名勿含空格）"
+	} else if targetOS == "linux" {
+		idsDNS = "dhcp://system"
+		dnsNote = "自动跟随物理网卡 DHCP DNS；若不生效可改为具体网卡名（如 dhcp://wlan0）"
+	}
+
+	return fmt.Sprintf(`// 由 shtech-connect clash snippet 生成（Clash Verge Rev 全局扩展脚本）
+// 说明：由于 Clash TUN 在系统底层拦截全局路由与 DNS，需要以下最小共存规则：
+//   1. shtech-connect 自身、CAS 登录页(ids) 与 VPN 入口(vpn) 走 DIRECT（防回环死锁）；
+//   2. 校内域名与网段走本地 SOCKS5 %s:%s；
+//   3. ids / vpn 排除 fake-ip，确保握手拿到真实 IP。
+
+function main(config, profileName) {
+  config.dns = config.dns || {};
+
+  if (config.dns["nameserver-policy"] && config.dns["nameserver-policy"]["+.shanghaitech.edu.cn"]) {
+    delete config.dns["nameserver-policy"]["+.shanghaitech.edu.cn"];
+  }
+
+  const ZJU = { name: "ZJU", type: "socks5", server: %q, port: %s };
+  config.proxies = [ZJU, ...(config.proxies || []).filter((p) => p && p.name !== "ZJU")];
+
+  const campus = /shanghaitech\.edu\.cn/i;
+  const base = (config.rules || []).filter((r) => !campus.test(String(r)));
+  config.rules = [
+    "PROCESS-NAME,%s,DIRECT",
+    "DOMAIN,ids.shanghaitech.edu.cn,DIRECT",
+    "DOMAIN,vpn.shanghaitech.edu.cn,DIRECT",
+    "IP-CIDR,10.15.44.192/32,DIRECT,no-resolve",
+    "IP-CIDR,59.78.171.0/24,DIRECT,no-resolve",
+    "IP-CIDR,119.78.254.0/24,DIRECT,no-resolve",
+    "DOMAIN-SUFFIX,shanghaitech.edu.cn,ZJU",
+    "IP-CIDR,10.15.0.0/16,ZJU,no-resolve",
+    "IP-CIDR,10.13.0.0/16,ZJU,no-resolve",
+    ...base
+  ];
+
+  // %s
+  config.dns["nameserver-policy"] = {
+    ...(config.dns["nameserver-policy"] || {}),
+    "ids.shanghaitech.edu.cn": [%q],
+    "vpn.shanghaitech.edu.cn": ["223.5.5.5", "https://dns.alidns.com/dns-query"]
+  };
+
+  if (!Array.isArray(config.dns["fake-ip-filter"])) {
+    config.dns["fake-ip-filter"] = [];
+  }
+  for (const host of ["ids.shanghaitech.edu.cn", "vpn.shanghaitech.edu.cn"]) {
+    if (!config.dns["fake-ip-filter"].includes(host)) {
+      config.dns["fake-ip-filter"].push(host);
+    }
+  }
+
+  return config;
+}
+`, host, port, host, port, procName, dnsNote, idsDNS)
+}
+
+// PatchOrCreateScript safely computes updated Script.js content without silently
+// overwriting unrelated custom user scripts.
+func PatchOrCreateScript(existing string, targetOS, socksAddr string) (updated string, changed bool, action string, err error) {
+	if targetOS == "" {
+		targetOS = runtime.GOOS
+	}
+	procName := "shtech-connect"
+	if targetOS == "windows" {
+		procName = "shtech-connect.exe"
+	}
+	wantRule := fmt.Sprintf(`"PROCESS-NAME,%s,DIRECT"`, procName)
+
+	if strings.TrimSpace(existing) == "" {
+		return RenderScript(targetOS, socksAddr), true, "create", nil
+	}
+	if strings.Contains(existing, wantRule) {
+		return existing, false, "already_configured", nil
+	}
+
+	// Safely insert shtech-connect right after legacy zju-connect rule, preserving user script.
+	for _, legacy := range []string{`"PROCESS-NAME,zju-connect,DIRECT",`, `"PROCESS-NAME,zju-connect.exe,DIRECT",`} {
+		if idx := strings.Index(existing, legacy); idx >= 0 {
+			lineStart := strings.LastIndex(existing[:idx], "\n") + 1
+			indent := existing[lineStart:idx]
+			lineEnd := strings.Index(existing[idx:], "\n")
+			insertAt := len(existing)
+			if lineEnd >= 0 {
+				insertAt = idx + lineEnd + 1
+			}
+			line := fmt.Sprintf("%s%s, // Added by shtech-connect clash apply\n", indent, wantRule)
+			return existing[:insertAt] + line + existing[insertAt:], true, "patch_legacy", nil
+		}
+	}
+
+	return "", false, "refused", fmt.Errorf("检测到现有自定义 Script.js 且不包含旧规则 zju-connect，为避免覆盖你的规则已停止自动修改；请运行 'shtech-connect clash snippet' 手动合并")
+}
+
 // ExportRuleProvider renders a Clash/mihomo rule-provider YAML payload from the
 // authoritative domain list issued by ShanghaiTech aTrust (clientResource).
 func ExportRuleProvider(domains []string) string {
