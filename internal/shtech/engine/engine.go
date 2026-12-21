@@ -52,11 +52,28 @@ const (
 	StateFailed     State = "FAILED"
 )
 
+type proxyOps struct {
+	inspect func(exeName string) clash.Status
+	current func() (sysproxy.State, error)
+	apply   func(prevFile, httpBind, bypass string) (bool, sysproxy.State, error)
+	restore func(prevFile string) (bool, error)
+}
+
+func defaultProxyOps() proxyOps {
+	return proxyOps{
+		inspect: clash.Inspect,
+		current: sysproxy.Current,
+		apply:   sysproxy.Apply,
+		restore: sysproxy.Restore,
+	}
+}
+
 type Engine struct {
 	cfg     config.Config
 	logger  *obs.Logger
 	version string
 	exePath string
+	proxy   proxyOps
 
 	mu            sync.RWMutex
 	state         State
@@ -70,6 +87,7 @@ type Engine struct {
 	activeClient  *atrustclient.Client
 	clashStatus   clash.Status
 	proxyManaged  bool
+	proxyYielded  bool
 	lastReloginAt time.Time
 }
 
@@ -80,6 +98,7 @@ func New(cfg config.Config, logger *obs.Logger, version string) *Engine {
 		logger:  logger,
 		version: version,
 		exePath: exe,
+		proxy:   defaultProxyOps(),
 		state:   StateInit,
 	}
 }
@@ -160,18 +179,31 @@ func DomainsCacheFile(stateDir string) string {
 }
 
 func saveDomainsCache(stateDir string, domains []string) error {
-	if err := os.MkdirAll(stateDir, 0o700); err != nil {
-		return err
-	}
 	raw, err := json.MarshalIndent(domains, "", "  ")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(DomainsCacheFile(stateDir), raw, 0o600)
+	return config.WriteFileAtomic(DomainsCacheFile(stateDir), raw, 0o600)
+}
+
+func (e *Engine) getProxyOps() proxyOps {
+	if e.proxy.inspect == nil {
+		return defaultProxyOps()
+	}
+	return e.proxy
+}
+
+func (e *Engine) ownedProxyStillActive(ops proxyOps) (bool, sysproxy.State, error) {
+	cur, err := ops.current()
+	if err != nil {
+		return true, sysproxy.State{}, err
+	}
+	return cur.Enabled && cur.Server == e.cfg.HTTPBind, cur, nil
 }
 
 func (e *Engine) applyProxyPolicy(traceID string) {
-	cs := clash.Inspect(filepath.Base(e.exePath))
+	ops := e.getProxyOps()
+	cs := ops.inspect(filepath.Base(e.exePath))
 	e.mu.Lock()
 	e.clashStatus = cs
 	e.mu.Unlock()
@@ -180,7 +212,7 @@ func (e *Engine) applyProxyPolicy(traceID string) {
 	case config.ProxyModeOff:
 		return
 	case config.ProxyModeGlobal:
-		changed, prev, err := sysproxy.Apply(e.cfg.PrevProxyFile(), e.cfg.HTTPBind, config.DefaultProxyBypassWin)
+		changed, prev, err := ops.apply(e.cfg.PrevProxyFile(), e.cfg.HTTPBind, config.DefaultProxyBypassWin)
 		if err != nil {
 			e.logger.Error("proxy", "apply_failed", "failed to apply global system proxy",
 				slog.String("trace_id", traceID), slog.String("err", err.Error()))
@@ -189,14 +221,28 @@ func (e *Engine) applyProxyPolicy(traceID string) {
 		if changed {
 			e.mu.Lock()
 			e.proxyManaged = true
+			e.proxyYielded = false
 			e.mu.Unlock()
 			e.logger.Info("proxy", "apply_global", fmt.Sprintf("system HTTP proxy set to %s (prev enabled=%v server=%q)", e.cfg.HTTPBind, prev.Enabled, prev.Server),
 				slog.String("trace_id", traceID))
 		}
 	case config.ProxyModeAuto:
 		if cs.Running {
-			if e.proxyManaged {
-				if restored, err := sysproxy.Restore(e.cfg.PrevProxyFile()); err == nil && restored {
+			e.mu.RLock()
+			managed := e.proxyManaged
+			e.mu.RUnlock()
+			if managed {
+				stillOwned, cur, err := e.ownedProxyStillActive(ops)
+				if err == nil && !stillOwned {
+					_ = os.Remove(e.cfg.PrevProxyFile())
+					e.mu.Lock()
+					e.proxyManaged = false
+					e.proxyYielded = true
+					e.mu.Unlock()
+					e.logger.Warn("proxy", "yield_external_for_clash",
+						fmt.Sprintf("system proxy changed externally to enabled=%v server=%q; skipping restore", cur.Enabled, cur.Server),
+						slog.String("trace_id", traceID))
+				} else if restored, rErr := ops.restore(e.cfg.PrevProxyFile()); rErr == nil && restored {
 					e.mu.Lock()
 					e.proxyManaged = false
 					e.mu.Unlock()
@@ -211,7 +257,28 @@ func (e *Engine) applyProxyPolicy(traceID string) {
 			}
 			return
 		}
-		changed, prev, err := sysproxy.Apply(e.cfg.PrevProxyFile(), e.cfg.HTTPBind, config.DefaultProxyBypassWin)
+		e.mu.RLock()
+		managed := e.proxyManaged
+		yielded := e.proxyYielded
+		e.mu.RUnlock()
+		if yielded {
+			return
+		}
+		if managed {
+			stillOwned, cur, err := e.ownedProxyStillActive(ops)
+			if err == nil && !stillOwned {
+				_ = os.Remove(e.cfg.PrevProxyFile())
+				e.mu.Lock()
+				e.proxyManaged = false
+				e.proxyYielded = true
+				e.mu.Unlock()
+				e.logger.Warn("proxy", "proxy_yielded_external",
+					fmt.Sprintf("system proxy was modified externally (enabled=%v server=%q); yielding to avoid fighting", cur.Enabled, cur.Server),
+					slog.String("trace_id", traceID))
+				return
+			}
+		}
+		changed, prev, err := ops.apply(e.cfg.PrevProxyFile(), e.cfg.HTTPBind, config.DefaultProxyBypassWin)
 		if err != nil {
 			e.logger.Error("proxy", "apply_failed", "failed to auto-enable system proxy",
 				slog.String("trace_id", traceID), slog.String("err", err.Error()))
@@ -228,12 +295,29 @@ func (e *Engine) applyProxyPolicy(traceID string) {
 }
 
 func (e *Engine) restoreProxyIfManaged(traceID string) {
-	restored, err := sysproxy.Restore(e.cfg.PrevProxyFile())
+	if _, err := os.Stat(e.cfg.PrevProxyFile()); os.IsNotExist(err) {
+		return
+	}
+	ops := e.getProxyOps()
+	if stillOwned, cur, err := e.ownedProxyStillActive(ops); err == nil && !stillOwned {
+		_ = os.Remove(e.cfg.PrevProxyFile())
+		e.mu.Lock()
+		e.proxyManaged = false
+		e.mu.Unlock()
+		e.logger.Info("proxy", "skip_restore_external",
+			fmt.Sprintf("system proxy is now owned externally (enabled=%v server=%q); skipping restore", cur.Enabled, cur.Server),
+			slog.String("trace_id", traceID))
+		return
+	}
+	restored, err := ops.restore(e.cfg.PrevProxyFile())
 	if err != nil {
 		e.logger.Error("proxy", "restore_failed", "failed to restore previous system proxy",
 			slog.String("trace_id", traceID), slog.String("err", err.Error()))
 		return
 	}
+	e.mu.Lock()
+	e.proxyManaged = false
+	e.mu.Unlock()
 	if restored {
 		e.logger.Info("proxy", "restored", "restored previous system proxy state", slog.String("trace_id", traceID))
 	}
@@ -374,9 +458,13 @@ func (e *Engine) startSession(ctx context.Context, traceID string, dnsAddr strin
 			}
 		}
 	} else {
-		if raw, err := os.ReadFile(e.cfg.ClientDataFile()); err == nil {
-			clientData = raw
+		raw, recovered, backup := loadClientDataSafe(e.cfg.ClientDataFile())
+		if recovered {
+			e.logger.Warn("auth", "corrupt_client_data",
+				fmt.Sprintf("corrupt client-data.json moved aside to %s; starting fresh login", filepath.Base(backup)),
+				slog.String("trace_id", traceID))
 		}
+		clientData = raw
 	}
 
 	underlayDialer, err := underlay.New(underlay.Options{
@@ -418,7 +506,7 @@ func (e *Engine) startSession(ctx context.Context, traceID string, dnsAddr strin
 		return nil, fmt.Errorf("aTrust setup failed: %w", err)
 	}
 
-	if err := os.WriteFile(e.cfg.ClientDataFile(), newClientData, 0o600); err != nil {
+	if err := config.WriteFileAtomic(e.cfg.ClientDataFile(), newClientData, 0o600); err != nil {
 		e.logger.Warn("auth", "save_client_data_failed", "failed to save session cache",
 			slog.String("trace_id", traceID), slog.String("err", err.Error()))
 	}
@@ -681,6 +769,18 @@ func (e *Engine) checkAndUpdate(traceID string, persist func()) probe.DualResult
 	}
 	persist()
 	return res
+}
+
+func loadClientDataSafe(path string) (data []byte, recovered bool, backup string) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, false, ""
+	}
+	var parsed auth.ClientAuthData
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return nil, true, config.MoveAsideCorrupt(path)
+	}
+	return raw, false, ""
 }
 
 func preserveDeviceData(raw []byte) []byte {

@@ -25,6 +25,25 @@ type Server struct {
 	cachedIP   net.IP
 	cachedAt   time.Time
 	onLog      func(level, msg string)
+	dohURL     string
+	httpClient *http.Client
+}
+
+const defaultDoHURL = "https://dns.alidns.com/resolve"
+
+func isUsableGatewayIP(ip net.IP) bool {
+	ip4 := ip.To4()
+	if ip4 == nil {
+		return false
+	}
+	if ip4.IsLoopback() || ip4.IsUnspecified() || ip4.IsMulticast() {
+		return false
+	}
+	// Reject Clash/TUN Fake-IP benchmark range (198.18.0.0/15).
+	if ip4[0] == 198 && (ip4[1] == 18 || ip4[1] == 19) {
+		return false
+	}
+	return true
 }
 
 func Start(host, fallbackIP string, onLog func(level, msg string)) (*Server, error) {
@@ -76,7 +95,7 @@ func (s *Server) resolveTarget() net.IP {
 	}
 	s.mu.RUnlock()
 
-	if ip, err := lookupDoH(s.host); err == nil {
+	if ip, err := lookupDoHWithClient(s.httpClient, s.dohURL, s.host); err == nil {
 		s.mu.Lock()
 		s.cachedIP = ip
 		s.cachedAt = time.Now()
@@ -89,13 +108,18 @@ func (s *Server) resolveTarget() net.IP {
 	return s.fallbackIP
 }
 
-func lookupDoH(host string) (net.IP, error) {
+func lookupDoHWithClient(client *http.Client, baseURL, host string) (net.IP, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.Proxy = nil
-	client := &http.Client{Transport: transport, Timeout: 3 * time.Second}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://dns.alidns.com/resolve?name="+host+"&type=1", nil)
+	if baseURL == "" {
+		baseURL = defaultDoHURL
+	}
+	if client == nil {
+		transport := http.DefaultTransport.(*http.Transport).Clone()
+		transport.Proxy = nil
+		client = &http.Client{Transport: transport, Timeout: 3 * time.Second}
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"?name="+host+"&type=1", nil)
 	if err != nil {
 		return nil, err
 	}
@@ -104,6 +128,9 @@ func lookupDoH(host string) (net.IP, error) {
 		return nil, err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("DoH HTTP %d", resp.StatusCode)
+	}
 	var body struct {
 		Answer []struct {
 			Type int    `json:"type"`
@@ -115,12 +142,12 @@ func lookupDoH(host string) (net.IP, error) {
 	}
 	for _, ans := range body.Answer {
 		if ans.Type == 1 {
-			if ip := net.ParseIP(ans.Data).To4(); ip != nil {
+			if ip := net.ParseIP(ans.Data).To4(); ip != nil && isUsableGatewayIP(ip) {
 				return ip, nil
 			}
 		}
 	}
-	return nil, fmt.Errorf("no A record returned")
+	return nil, fmt.Errorf("no usable A record returned")
 }
 
 func (s *Server) serve() {

@@ -8,8 +8,9 @@ import (
 	"net"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
+
+	"github.com/mythologyli/zju-connect/internal/shtech/config"
 )
 
 func activeService() (string, error) {
@@ -73,9 +74,8 @@ func applyOS(prevFile, httpBind, bypass string) (bool, State, error) {
 	}
 	prev := queryService(svc)
 	if _, err := os.Stat(prevFile); os.IsNotExist(err) {
-		_ = os.MkdirAll(filepath.Dir(prevFile), 0o700)
 		raw, _ := json.Marshal(prev)
-		_ = os.WriteFile(prevFile, raw, 0o600)
+		_ = config.WriteFileAtomic(prevFile, raw, 0o600)
 	}
 	host, port, err := net.SplitHostPort(httpBind)
 	if err != nil {
@@ -108,7 +108,8 @@ func restoreOS(prevFile string) (bool, error) {
 	}
 	var prev State
 	if err := json.Unmarshal(raw, &prev); err != nil {
-		return false, err
+		backup := config.MoveAsideCorrupt(prevFile)
+		return false, fmt.Errorf("corrupt prev-proxy backup moved aside (%s): %w", backup, err)
 	}
 	svc := prev.Service
 	if svc == "" {

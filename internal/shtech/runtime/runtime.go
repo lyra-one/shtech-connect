@@ -9,7 +9,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"path/filepath"
 	"time"
 
 	atrustclient "github.com/mythologyli/zju-connect/client/atrust"
@@ -48,18 +47,11 @@ func randomToken() string {
 }
 
 func WriteInfo(path string, info Info) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return err
-	}
 	raw, err := json.MarshalIndent(info, "", "  ")
 	if err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
+	return config.WriteFileAtomic(path, raw, 0o600)
 }
 
 func ReadInfo(path string) (Info, error) {

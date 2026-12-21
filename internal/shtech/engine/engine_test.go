@@ -3,9 +3,15 @@ package engine
 import (
 	"encoding/json"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/mythologyli/zju-connect/client/atrust/auth"
+	"github.com/mythologyli/zju-connect/internal/shtech/clash"
+	"github.com/mythologyli/zju-connect/internal/shtech/config"
+	"github.com/mythologyli/zju-connect/internal/shtech/obs"
+	"github.com/mythologyli/zju-connect/internal/shtech/sysproxy"
 )
 
 func TestStateLevelSeverity(t *testing.T) {
@@ -44,5 +50,108 @@ func TestPreserveDeviceDataKeepsDeviceIDAndDropsCookies(t *testing.T) {
 	}
 	if preserveDeviceData([]byte(`not-json`)) != nil {
 		t.Fatal("invalid JSON should return nil")
+	}
+}
+
+func TestLoadClientDataSafeRecoversCorruptFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "client-data.json")
+	if err := os.WriteFile(path, []byte(`{"cookies":[{"name":"si`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	data, recovered, backup := loadClientDataSafe(path)
+	if data != nil || !recovered || backup == "" {
+		t.Fatalf("got data=%v recovered=%v backup=%q, want nil/true/non-empty", data, recovered, backup)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("expected corrupt file to be moved aside, stat err=%v", err)
+	}
+	if _, err := os.Stat(backup); err != nil {
+		t.Fatalf("expected backup file at %s: %v", backup, err)
+	}
+}
+
+func TestApplyProxyPolicyLifecycleAndExternalYield(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Default()
+	cfg.StateDir = dir
+	cfg.ProxyMode = config.ProxyModeAuto
+	logger, err := obs.New(cfg.EventsLogFile(), nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer logger.Close()
+
+	var (
+		clashRunning bool
+		curProxy     sysproxy.State
+		applyCalls   int
+		restoreCalls int
+	)
+	eng := New(cfg, logger, "test")
+	eng.proxy = proxyOps{
+		inspect: func(string) clash.Status {
+			return clash.Status{Running: clashRunning, HasProcessDir: true, HasAuthCIDR: true, HasVPNRule: true, HasIDSRule: true}
+		},
+		current: func() (sysproxy.State, error) {
+			return curProxy, nil
+		},
+		apply: func(prevFile, httpBind, bypass string) (bool, sysproxy.State, error) {
+			applyCalls++
+			prev := curProxy
+			_ = config.WriteFileAtomic(prevFile, []byte(`{"enabled":false}`), 0o600)
+			curProxy = sysproxy.State{Enabled: true, Server: httpBind, Override: bypass}
+			return true, prev, nil
+		},
+		restore: func(prevFile string) (bool, error) {
+			restoreCalls++
+			_ = os.Remove(prevFile)
+			curProxy = sysproxy.State{Enabled: false}
+			return true, nil
+		},
+	}
+
+	// 1. No Clash -> auto-enable system proxy.
+	eng.applyProxyPolicy("t1")
+	if applyCalls != 1 || !curProxy.Enabled || curProxy.Server != cfg.HTTPBind || !eng.proxyManaged {
+		t.Fatalf("after auto apply: calls=%d proxy=%+v managed=%v", applyCalls, curProxy, eng.proxyManaged)
+	}
+
+	// 2. Clash starts later -> restore original proxy and stand down.
+	clashRunning = true
+	eng.applyProxyPolicy("t2")
+	if restoreCalls != 1 || curProxy.Enabled || eng.proxyManaged {
+		t.Fatalf("after clash start: restores=%d proxy=%+v managed=%v", restoreCalls, curProxy, eng.proxyManaged)
+	}
+
+	// 3. Clash exits -> re-enable proxy, then graceful shutdown restores it.
+	clashRunning = false
+	eng.applyProxyPolicy("t3")
+	if applyCalls != 2 || !curProxy.Enabled || !eng.proxyManaged {
+		t.Fatalf("after clash exit: calls=%d proxy=%+v managed=%v", applyCalls, curProxy, eng.proxyManaged)
+	}
+	eng.restoreProxyIfManaged("t4")
+	if restoreCalls != 2 || curProxy.Enabled || eng.proxyManaged {
+		t.Fatalf("after shutdown restore: restores=%d proxy=%+v managed=%v", restoreCalls, curProxy, eng.proxyManaged)
+	}
+
+	// 4. External proxy tool overrides system proxy -> never fight or clobber on exit.
+	eng.applyProxyPolicy("t5")
+	if applyCalls != 3 || !eng.proxyManaged {
+		t.Fatalf("expected re-apply, calls=%d managed=%v", applyCalls, eng.proxyManaged)
+	}
+	curProxy = sysproxy.State{Enabled: true, Server: "127.0.0.1:8888"}
+	eng.applyProxyPolicy("t6")
+	if applyCalls != 3 || curProxy.Server != "127.0.0.1:8888" || eng.proxyManaged || !eng.proxyYielded {
+		t.Fatalf("expected yield to external proxy, calls=%d proxy=%+v managed=%v yielded=%v",
+			applyCalls, curProxy, eng.proxyManaged, eng.proxyYielded)
+	}
+	eng.applyProxyPolicy("t7")
+	if applyCalls != 3 || curProxy.Server != "127.0.0.1:8888" {
+		t.Fatalf("must stay yielded on subsequent ticks, calls=%d proxy=%+v", applyCalls, curProxy)
+	}
+	eng.restoreProxyIfManaged("t8")
+	if restoreCalls != 2 || curProxy.Server != "127.0.0.1:8888" {
+		t.Fatalf("shutdown must not clobber external proxy, restores=%d proxy=%+v", restoreCalls, curProxy)
 	}
 }

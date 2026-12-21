@@ -4,11 +4,13 @@ package sysproxy
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
-	"path/filepath"
 
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
+
+	"github.com/mythologyli/zju-connect/internal/shtech/config"
 )
 
 const inetSettingsPath = `Software\Microsoft\Windows\CurrentVersion\Internet Settings`
@@ -91,11 +93,8 @@ func applyOS(prevFile, httpBind, bypass string) (bool, State, error) {
 		Override: snap.ProxyOverride.Str,
 	}
 	if _, err := os.Stat(prevFile); os.IsNotExist(err) {
-		if err := os.MkdirAll(filepath.Dir(prevFile), 0o700); err != nil {
-			return false, prev, err
-		}
 		raw, _ := json.Marshal(snap)
-		if err := os.WriteFile(prevFile, raw, 0o600); err != nil {
+		if err := config.WriteFileAtomic(prevFile, raw, 0o600); err != nil {
 			return false, prev, err
 		}
 	}
@@ -130,7 +129,8 @@ func restoreOS(prevFile string) (bool, error) {
 	}
 	var snap winSnapshot
 	if err := json.Unmarshal(raw, &snap); err != nil {
-		return false, err
+		backup := config.MoveAsideCorrupt(prevFile)
+		return false, fmt.Errorf("corrupt prev-proxy backup moved aside (%s): %w", backup, err)
 	}
 	k, err := registry.OpenKey(registry.CURRENT_USER, inetSettingsPath, registry.SET_VALUE)
 	if err != nil {

@@ -21,8 +21,18 @@ jobs:
       - run: go test -race ./dial ./client/atrust ./client/atrust/auth ./internal/shtech/... ./cmd/shtech-connect ./resolve ./internal/hook_func
       - run: go vet ./cmd/shtech-connect ./internal/shtech/... ./dial ./client/atrust/... ./resolve ./service ./internal/hook_func
 
+  test-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25.x"
+      - run: go test ./internal/shtech/... ./cmd/shtech-connect ./dial ./client/atrust/... ./resolve ./internal/hook_func
+      - run: go vet ./cmd/shtech-connect ./internal/shtech/...
+
   build:
-    needs: test
+    needs: [test, test-windows]
     strategy:
       fail-fast: false
       matrix:
