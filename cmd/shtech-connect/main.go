@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"syscall"
 	"time"
@@ -32,16 +33,64 @@ import (
 )
 
 var (
-	version   = "dev"
-	commit    = "unknown"
-	buildDate = "unknown"
+	version    = "dev"
+	commit     = "unknown"
+	buildDate  = "unknown"
+	pauseCheck = ownsStandaloneConsole
 )
 
 func main() {
-	os.Exit(run(os.Args[1:]))
+	exitCode := 0
+	var lastLogPath string
+	defer func() {
+		if r := recover(); r != nil {
+			fmt.Fprintf(os.Stderr, "\n[ERR] 程序发生未预期异常：%v\n%s\n", obs.Redact(fmt.Sprint(r)), obs.Redact(string(debug.Stack())))
+			if lastLogPath == "" {
+				if cfg, err := config.Load(""); err == nil {
+					lastLogPath = cfg.EventsLogFile()
+				}
+			}
+			waitExitIfStandalone(2, lastLogPath)
+			os.Exit(2)
+		}
+		os.Exit(exitCode)
+	}()
+	exitCode, lastLogPath = runWithLogPath(os.Args[1:])
+}
+
+func waitExitIfStandalone(exitCode int, logPath string) {
+	if exitCode == 0 || !pauseCheck() {
+		return
+	}
+	fmt.Fprintf(os.Stderr, "\n[提示] 程序因上述错误已停止（退出码 %d），窗口已保留便于查看。\n", exitCode)
+	if logPath != "" {
+		fmt.Fprintf(os.Stderr, "[提示] 可追溯日志文件：%s\n", logPath)
+	}
+	fmt.Fprint(os.Stderr, "按回车键关闭窗口...")
+	_, _ = bufio.NewReader(os.Stdin).ReadString('\n')
+}
+
+func formatStartErrorHint(errMsg string) string {
+	switch {
+	case strings.Contains(errMsg, "CAPTCHA_REQUIRED"):
+		return "处理建议：账号已触发图形验证码。请先在浏览器打开上方 https://ids.shanghaitech.edu.cn/... 链接完成一次正常登录，再重新运行 shtech-connect（请勿短时间连续重试）。"
+	case strings.Contains(errMsg, "CAS_AUTH_FAILED"):
+		return "处理建议：学号或密码被统一身份认证拒绝。如已保存旧凭据，请先运行 'shtech-connect logout'，在浏览器确认密码无误后再运行 'shtech-connect login'。"
+	case strings.Contains(errMsg, "AUTH_NO_CREDENTIALS"):
+		return "处理建议：请先运行 'shtech-connect login' 保存学号与密码，或直接双击/在终端交互运行 'shtech-connect start'。"
+	case strings.Contains(errMsg, "already running"):
+		return "处理建议：已有实例在运行。可运行 'shtech-connect status' 查看状态，或 'shtech-connect stop' 停止后重试。"
+	default:
+		return "处理建议：运行 'shtech-connect doctor' 检查网络与配置，或用 'shtech-connect logs --level warn --tail 50' 查看详情。"
+	}
 }
 
 func run(args []string) int {
+	code, _ := runWithLogPath(args)
+	return code
+}
+
+func runWithLogPath(args []string) (int, string) {
 	cmd := "start"
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 		cmd = args[0]
@@ -49,37 +98,37 @@ func run(args []string) int {
 	}
 	switch cmd {
 	case "start":
-		return cmdStart(args)
+		return cmdStartWithLogPath(args)
 	case "status":
-		return cmdStatus(args)
+		return cmdStatus(args), ""
 	case "stop":
-		return cmdStop(args)
+		return cmdStop(args), ""
 	case "doctor":
-		return cmdDoctor(args)
+		return cmdDoctor(args), ""
 	case "logs":
-		return cmdLogs(args)
+		return cmdLogs(args), ""
 	case "login":
-		return cmdLogin(args)
+		return cmdLogin(args), ""
 	case "logout":
-		return cmdLogout(args)
+		return cmdLogout(args), ""
 	case "trust":
-		return cmdTrust(args)
+		return cmdTrust(args), ""
 	case "autostart":
-		return cmdAutostart(args)
+		return cmdAutostart(args), ""
 	case "clash":
-		return cmdClash(args)
+		return cmdClash(args), ""
 	case "export-clash-rules":
-		return cmdExportClashRules(args)
+		return cmdExportClashRules(args), ""
 	case "version", "-v", "--version":
 		fmt.Printf("shtech-connect %s (提交=%s 构建=%s)\n", version, commit, buildDate)
-		return 0
+		return 0, ""
 	case "help", "-h", "--help":
 		printUsage()
-		return 0
+		return 0, ""
 	default:
 		fmt.Fprintf(os.Stderr, "未知命令：%q\n\n", cmd)
 		printUsage()
-		return 2
+		return 2, ""
 	}
 }
 
@@ -116,23 +165,36 @@ func printUsage() {
 }
 
 func cmdStart(args []string) int {
+	code, _ := cmdStartWithLogPath(args)
+	return code
+}
+
+func cmdStartWithLogPath(args []string) (int, string) {
 	fs := flag.NewFlagSet("start", flag.ContinueOnError)
 	proxyFlag := fs.String("proxy", "", "系统代理策略：auto / global / off")
 	debugFlag := fs.Bool("debug", false, "启用调试日志")
+	noPause := fs.Bool("no-pause", false, "出错退出时不等待回车（适用于脚本或非交互环境）")
 	stateDir := fs.String("state-dir", "", "覆盖状态目录路径")
 	if err := fs.Parse(args); err != nil {
-		return 2
+		return 2, ""
 	}
 	cfg, err := config.Load(*stateDir)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[ERR] 读取配置失败：%v\n", err)
-		return 1
+		if !*noPause {
+			waitExitIfStandalone(1, "")
+		}
+		return 1, ""
 	}
+	logPath := cfg.EventsLogFile()
 	if *proxyFlag != "" {
 		pm, err := config.ParseProxyMode(*proxyFlag)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "[ERR] 代理模式无效：%v\n", err)
-			return 2
+			if !*noPause {
+				waitExitIfStandalone(2, logPath)
+			}
+			return 2, logPath
 		}
 		cfg.ProxyMode = pm
 	}
@@ -140,24 +202,32 @@ func cmdStart(args []string) int {
 		cfg.Debug = true
 	}
 
-	logger, err := obs.New(cfg.EventsLogFile(), os.Stdout, cfg.Debug)
+	logger, err := obs.New(logPath, os.Stdout, cfg.Debug)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[ERR] 初始化日志失败：%v\n", err)
-		return 1
+		if !*noPause {
+			waitExitIfStandalone(1, logPath)
+		}
+		return 1, logPath
 	}
 	defer logger.Close()
-	fmt.Printf("shtech-connect %s | 日志文件：%s（查询：shtech-connect logs --level warn）\n", version, cfg.EventsLogFile())
+	fmt.Printf("shtech-connect %s | 日志文件：%s（查询：shtech-connect logs --level warn）\n", version, logPath)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	eng := engine.New(cfg, logger, version)
 	if err := eng.Run(ctx); err != nil {
-		fmt.Fprintf(os.Stderr, "[ERR] 启动失败：%v\n", obs.Redact(err.Error()))
-		fmt.Fprintf(os.Stderr, "可追溯日志：%s\n", cfg.EventsLogFile())
-		return 1
+		redacted := obs.Redact(err.Error())
+		fmt.Fprintf(os.Stderr, "\n[ERR] 启动失败：%s\n", redacted)
+		fmt.Fprintf(os.Stderr, "%s\n", formatStartErrorHint(redacted))
+		fmt.Fprintf(os.Stderr, "可追溯日志：%s\n", logPath)
+		if !*noPause {
+			waitExitIfStandalone(1, logPath)
+		}
+		return 1, logPath
 	}
-	return 0
+	return 0, logPath
 }
 
 func cmdStatus(args []string) int {

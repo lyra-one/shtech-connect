@@ -245,37 +245,99 @@ type sessionHandle struct {
 
 func (e *Engine) acquireCASCallback(ctx context.Context, traceID string) (string, error) {
 	e.setState(StateAuth, traceID, "authenticating via ShanghaiTech CAS")
-	creds, credErr := cred.Load(e.cfg.StateDir)
+	isTTY := term.IsTerminal(int(os.Stdin.Fd()))
 	var interactiveReader *bufio.Reader
-	if credErr != nil {
-		if !term.IsTerminal(int(os.Stdin.Fd())) {
-			return "", errors.New("AUTH_NO_CREDENTIALS: 未保存登录凭据（请先运行 shtech-connect login 或设置环境变量 SHTECH_USERNAME / SHTECH_PASSWORD）")
+	getReader := func() *bufio.Reader {
+		if interactiveReader == nil {
+			interactiveReader = bufio.NewReader(os.Stdin)
 		}
-		e.logger.Warn("auth", "no_saved_credentials", "未检测到已保存凭据，正在提示输入学号与密码", slog.String("trace_id", traceID))
-		interactiveReader = bufio.NewReader(os.Stdin)
+		return interactiveReader
+	}
+	promptCreds := func() (cred.Credentials, error) {
+		r := getReader()
 		fmt.Print("上科大学号：")
-		username, readErr := interactiveReader.ReadString('\n')
+		username, readErr := r.ReadString('\n')
 		if readErr != nil {
-			return "", fmt.Errorf("AUTH_NO_CREDENTIALS: 读取学号失败：%w", readErr)
+			return cred.Credentials{}, fmt.Errorf("AUTH_NO_CREDENTIALS: 读取学号失败：%w", readErr)
 		}
 		username = strings.TrimSpace(username)
 		fmt.Print("上科大密码（输入不回显）：")
 		pwBytes, readErr := term.ReadPassword(int(os.Stdin.Fd()))
 		fmt.Println()
 		if readErr != nil {
-			return "", fmt.Errorf("AUTH_NO_CREDENTIALS: 读取密码失败：%w", readErr)
+			return cred.Credentials{}, fmt.Errorf("AUTH_NO_CREDENTIALS: 读取密码失败：%w", readErr)
 		}
 		if username == "" || len(pwBytes) == 0 {
-			return "", errors.New("AUTH_NO_CREDENTIALS: 学号或密码为空")
+			return cred.Credentials{}, errors.New("AUTH_NO_CREDENTIALS: 学号或密码为空")
 		}
-		creds = cred.Credentials{Username: username, Password: string(pwBytes), Source: "interactive"}
+		return cred.Credentials{Username: username, Password: string(pwBytes), Source: "interactive"}, nil
 	}
-	res, loginErr := cas.Login(ctx, creds.Username, creds.Password, e.cfg.ServerAddress)
-	if loginErr != nil {
+
+	creds, credErr := cred.Load(e.cfg.StateDir)
+	if credErr != nil {
+		if !isTTY {
+			return "", errors.New("AUTH_NO_CREDENTIALS: 未保存登录凭据（请先运行 shtech-connect login 或设置环境变量 SHTECH_USERNAME / SHTECH_PASSWORD）")
+		}
+		e.logger.Warn("auth", "no_saved_credentials", "未检测到已保存凭据，正在提示输入学号与密码", slog.String("trace_id", traceID))
+		var err error
+		creds, err = promptCreds()
+		if err != nil {
+			return "", err
+		}
+	}
+
+	const maxInteractiveAttempts = 2
+	for attempt := 0; attempt < maxInteractiveAttempts; attempt++ {
+		res, loginErr := cas.Login(ctx, creds.Username, creds.Password, e.cfg.ServerAddress)
+		if loginErr == nil {
+			// Only persist interactive credentials after CAS verifies them, so a typo
+			// is never replayed into the 3-strike captcha lockout on subsequent runs.
+			if creds.Source == "interactive" && interactiveReader != nil {
+				fmt.Print("登录验证成功，是否安全保存至系统凭据库以便后续自动登录？[Y/n]：")
+				answer, _ := getReader().ReadString('\n')
+				answer = strings.ToLower(strings.TrimSpace(answer))
+				if answer == "" || answer == "y" || answer == "yes" {
+					if loc, saveErr := cred.Save(e.cfg.StateDir, creds.Username, creds.Password); saveErr == nil {
+						e.logger.Info("auth", "credentials_saved", "saved credentials securely ("+loc+")", slog.String("trace_id", traceID))
+					} else {
+						e.logger.Warn("auth", "credentials_save_failed", "could not save credentials to OS keyring",
+							slog.String("trace_id", traceID), slog.String("err", saveErr.Error()))
+					}
+				}
+			}
+			e.logger.Info("auth", "cas_ticket_acquired", fmt.Sprintf("acquired CAS ticket using %s credentials", creds.Source),
+				slog.String("trace_id", traceID))
+			return res.CallbackURL, nil
+		}
+
 		if errors.Is(loginErr, cas.ErrCaptchaRequired) {
 			return "", fmt.Errorf("CAPTCHA_REQUIRED: %w", loginErr)
 		}
 		if errors.Is(loginErr, cas.ErrAuthFailed) {
+			if attempt+1 < maxInteractiveAttempts && isTTY {
+				if creds.Source == "interactive" {
+					fmt.Fprintf(os.Stderr, "\n[ERR] 认证失败（凭据未保存）：%s\n", obs.Redact(loginErr.Error()))
+					fmt.Print("是否重新输入学号与密码再试一次？（提示：连续失败 3 次会触发验证码）[y/N]：")
+				} else {
+					fmt.Fprintf(os.Stderr, "\n[ERR] 已保存凭据（%s）认证失败：%s\n", creds.Source, obs.Redact(loginErr.Error()))
+					fmt.Print("是否清除已保存的错误凭据并立即重新输入？[y/N]：")
+				}
+				ans, _ := getReader().ReadString('\n')
+				ans = strings.ToLower(strings.TrimSpace(ans))
+				if ans == "y" || ans == "yes" {
+					if creds.Source != "interactive" {
+						if _, delErr := cred.Delete(e.cfg.StateDir); delErr == nil {
+							e.logger.Info("auth", "saved_credentials_cleared", "cleared rejected saved credentials before retry", slog.String("trace_id", traceID))
+						}
+					}
+					nextCreds, pErr := promptCreds()
+					if pErr != nil {
+						return "", pErr
+					}
+					creds = nextCreds
+					continue
+				}
+			}
 			if creds.Source == "interactive" {
 				return "", fmt.Errorf("CAS login failed (credentials NOT saved): %w", loginErr)
 			}
@@ -283,24 +345,7 @@ func (e *Engine) acquireCASCallback(ctx context.Context, traceID string) (string
 		}
 		return "", fmt.Errorf("CAS login failed: %w", loginErr)
 	}
-	// Only persist interactive credentials after CAS verifies them, so a typo
-	// is never replayed into the 3-strike captcha lockout on subsequent runs.
-	if creds.Source == "interactive" && interactiveReader != nil {
-		fmt.Print("登录验证成功，是否安全保存至系统凭据库以便后续自动登录？[Y/n]：")
-		answer, _ := interactiveReader.ReadString('\n')
-		answer = strings.ToLower(strings.TrimSpace(answer))
-		if answer == "" || answer == "y" || answer == "yes" {
-			if loc, saveErr := cred.Save(e.cfg.StateDir, creds.Username, creds.Password); saveErr == nil {
-				e.logger.Info("auth", "credentials_saved", "saved credentials securely ("+loc+")", slog.String("trace_id", traceID))
-			} else {
-				e.logger.Warn("auth", "credentials_save_failed", "could not save credentials to OS keyring",
-					slog.String("trace_id", traceID), slog.String("err", saveErr.Error()))
-			}
-		}
-	}
-	e.logger.Info("auth", "cas_ticket_acquired", fmt.Sprintf("acquired CAS ticket using %s credentials", creds.Source),
-		slog.String("trace_id", traceID))
-	return res.CallbackURL, nil
+	return "", errors.New("CAS login failed: exceeded interactive retry limit")
 }
 
 func (e *Engine) startSession(ctx context.Context, traceID string, dnsAddr string, forceRelogin bool) (*sessionHandle, error) {
