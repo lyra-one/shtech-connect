@@ -31,6 +31,7 @@ import (
 	"github.com/mythologyli/zju-connect/internal/shtech/runtime"
 	"github.com/mythologyli/zju-connect/internal/shtech/sysproxy"
 	"github.com/mythologyli/zju-connect/internal/shtech/ui"
+	"github.com/mythologyli/zju-connect/internal/shtech/updater"
 )
 
 var (
@@ -41,6 +42,9 @@ var (
 )
 
 func main() {
+	if exe, err := os.Executable(); err == nil {
+		updater.CleanupOld(exe)
+	}
 	exitCode := 0
 	var lastLogPath string
 	defer func() {
@@ -141,6 +145,8 @@ func runWithLogPath(args []string) (int, string) {
 		return cmdClash(args), ""
 	case "export-clash-rules":
 		return cmdExportClashRules(args), ""
+	case "update":
+		return cmdUpdate(args), ""
 	case "version", "-v", "--version":
 		th := ui.Stdout()
 		fmt.Printf("%s %s %s\n", th.Brand("shtech-connect"), th.Accent(version), th.Dim(fmt.Sprintf("(提交=%s 构建=%s)", commit, buildDate)))
@@ -166,7 +172,7 @@ func printUsage() {
 
 	fmt.Println(th.Key("命令参考："))
 	cmds := [][2]string{
-		{"[start] [--proxy auto|global|off] [--debug] [--no-pause] [--state-dir DIR]", "启动 VPN、自愈守护并按策略管理代理"},
+		{"[start] [--proxy auto|global|off] [--debug] [--no-pause] [--no-update-check] [--state-dir DIR]", "启动 VPN、自愈守护并按策略管理代理"},
 		{"status [--json] [--state-dir DIR]", "实测 HTTP/SOCKS5 隧道，查看进程、节点、虚拟 IP 与 Clash 状态"},
 		{"stop [--state-dir DIR]", "优雅停止后台实例，并自动恢复先前的系统代理设置"},
 		{"doctor [--state-dir DIR]", "一键体检网关、DNS、CAS 登录页、Clash 规则、凭据与日志"},
@@ -177,6 +183,7 @@ func printUsage() {
 		{"autostart on|off|status [--proxy auto|global|off]", "管理开机登录自启（免管理员权限）"},
 		{"clash status|snippet|apply [--os darwin|windows|linux] [--dry-run]", "检测 Clash 规则、输出或安全写入 Script.js"},
 		{"export-clash-rules [--output FILE] [--state-dir DIR]", "导出服务端域名清单为 Clash rule-provider YAML"},
+		{"update [--check] [--yes]", "从 GitHub Releases 检查并下载校验 SHA256 后自动更新"},
 		{"version", "显示版本与构建信息"},
 		{"help", "显示本帮助信息"},
 	}
@@ -195,6 +202,7 @@ func cmdStartWithLogPath(args []string) (int, string) {
 	proxyFlag := fs.String("proxy", "", "系统代理策略：auto / global / off")
 	debugFlag := fs.Bool("debug", false, "启用调试日志")
 	noPause := fs.Bool("no-pause", false, "出错退出时不等待回车（适用于脚本或非交互环境）")
+	noUpdateCheck := fs.Bool("no-update-check", false, "跳过启动时的后台更新检查")
 	stateDir := fs.String("state-dir", "", "覆盖状态目录路径")
 	if err := fs.Parse(args); err != nil {
 		return 2, ""
@@ -240,18 +248,98 @@ func cmdStartWithLogPath(args []string) (int, string) {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	type updateResult struct {
+		info updater.Info
+		err  error
+	}
+	var updateCh chan updateResult
+	if cfg.CheckUpdates && !*noUpdateCheck && version != "dev" && !strings.HasPrefix(version, "dev-") {
+		updateCh = make(chan updateResult, 1)
+		go func() {
+			uctx, ucancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer ucancel()
+			info, uerr := updater.NewClient().CheckLatest(uctx, version)
+			if uerr != nil {
+				logger.Warn("updater", "update_check_failed", fmt.Sprintf("检查更新失败：%s", uerr.Error()))
+			} else if info.HasUpdate {
+				logger.Info("updater", "update_available",
+					fmt.Sprintf("发现新版本 %s（当前 %s）：%s；停止时可按 y 一键更新，或运行 shtech-connect update",
+						info.LatestVersion, info.CurrentVersion, info.ReleaseURL))
+			}
+			updateCh <- updateResult{info: info, err: uerr}
+		}()
+	}
+
 	eng := engine.New(cfg, logger, version)
-	if err := eng.Run(ctx); err != nil {
-		redacted := obs.Redact(err.Error())
+	runErr := eng.Run(ctx)
+	exitCode := 0
+	if runErr != nil {
+		exitCode = 1
+		redacted := obs.Redact(runErr.Error())
 		fmt.Fprintf(os.Stderr, "\n%s %s\n", eth.LevelTag("ERR"), eth.Err("启动失败："+redacted))
 		fmt.Fprintf(os.Stderr, "%s\n", eth.Accent(formatStartErrorHint(redacted)))
 		fmt.Fprintf(os.Stderr, "%s %s\n", eth.Key("可追溯日志："), eth.Path(logPath))
-		if !*noPause {
-			waitExitIfStandalone(1, logPath)
-		}
-		return 1, logPath
 	}
-	return 0, logPath
+
+	// Before pausing/closing an interactive console, surface any update result
+	// and let the user choose y/N to download & apply from GitHub.
+	promptedUpdate := false
+	if updateCh != nil && !*noPause && term.IsTerminal(int(os.Stdin.Fd())) {
+		var ur updateResult
+		got := false
+		if exitCode != 0 {
+			select {
+			case ur = <-updateCh:
+				got = true
+			case <-time.After(1500 * time.Millisecond):
+			}
+		} else {
+			select {
+			case ur = <-updateCh:
+				got = true
+			default:
+			}
+		}
+		if got && ur.err == nil && ur.info.HasUpdate {
+			promptedUpdate = true
+			fmt.Printf("\n%s 发现新版本 %s（当前 %s）\n", th.LevelTag("INFO"), th.Accent(ur.info.LatestVersion), th.Dim(ur.info.CurrentVersion))
+			fmt.Printf("  发布页：%s\n", th.URL(ur.info.ReleaseURL))
+			fmt.Print(th.Key("是否立即从 GitHub 下载、校验 SHA256 并自动更新？[y/N]："))
+			ans, _ := bufio.NewReader(os.Stdin).ReadString('\n')
+			ans = strings.ToLower(strings.TrimSpace(ans))
+			if ans == "y" || ans == "yes" {
+				if exe, eErr := os.Executable(); eErr != nil {
+					fmt.Fprintf(os.Stderr, "%s 无法获取当前程序路径：%v\n", eth.LevelTag("ERR"), eErr)
+				} else {
+					fmt.Println(th.Dim("正在下载并校验 SHA256..."))
+					uctx, ucancel := context.WithTimeout(context.Background(), 60*time.Second)
+					aErr := updater.NewClient().Apply(uctx, ur.info, exe)
+					ucancel()
+					if aErr != nil {
+						logger.Error("updater", "update_apply_failed", aErr.Error())
+						fmt.Fprintf(os.Stderr, "%s 自动更新失败：%s\n", eth.LevelTag("ERR"), eth.Err(aErr.Error()))
+						fmt.Fprintf(os.Stderr, "  手动下载：%s\n", eth.URL(ur.info.ReleaseURL))
+						if exitCode == 0 {
+							exitCode = 1
+						}
+					} else {
+						logger.Info("updater", "update_applied", fmt.Sprintf("updated %s -> %s", version, ur.info.LatestVersion))
+						fmt.Printf("%s 已更新至 %s！重新启动 shtech-connect 即可使用新版本。\n", th.LevelTag("OK"), th.OK(ur.info.LatestVersion))
+					}
+				}
+			}
+		}
+	}
+
+	if !*noPause {
+		if exitCode != 0 {
+			waitExitIfStandalone(exitCode, logPath)
+		} else if promptedUpdate && pauseCheck() {
+			fmt.Fprint(os.Stderr, "\n按回车键关闭窗口...")
+			_, _ = bufio.NewReader(os.Stdin).ReadString('\n')
+		}
+	}
+	return exitCode, logPath
 }
 
 func cmdStatus(args []string) int {
@@ -880,5 +968,76 @@ func cmdExportClashRules(args []string) int {
 		return 1
 	}
 	fmt.Printf("已导出 %d 条域名至 %s\n", len(domains), *output)
+	return 0
+}
+
+func cmdUpdate(args []string) int {
+	fs := flag.NewFlagSet("update", flag.ContinueOnError)
+	checkOnly := fs.Bool("check", false, "仅检查是否有新版本，不下载替换")
+	yes := fs.Bool("yes", false, "跳过确认提示，直接下载校验并更新")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	th := ui.Stdout()
+	eth := ui.Stderr()
+	fmt.Print(th.Banner(version, "从 GitHub Releases 检查更新"))
+
+	cli := updater.NewClient()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	info, err := cli.CheckLatest(ctx, version)
+	cancel()
+	if err != nil {
+		if strings.Contains(err.Error(), updater.ErrDevVersion.Error()) {
+			fmt.Printf("%s 当前为开发构建（%s），跳过自动更新检查。\n", th.LevelTag("WARN"), th.Dim(version))
+			return 0
+		}
+		fmt.Fprintf(os.Stderr, "%s %s\n", eth.LevelTag("ERR"), eth.Err(err.Error()))
+		fmt.Fprintf(os.Stderr, "手动下载地址：%s\n", eth.URL("https://github.com/"+updater.DefaultRepo+"/releases/latest"))
+		return 1
+	}
+	if !info.HasUpdate {
+		fmt.Printf("%s 当前已是最新版本：%s（远端最新：%s）\n", th.LevelTag("OK"), th.OK(info.CurrentVersion), th.Bold(info.LatestVersion))
+		return 0
+	}
+	fmt.Printf("发现新版本    ：%s → %s\n", th.Dim(info.CurrentVersion), th.OK(info.LatestVersion))
+	if info.AssetSize > 0 {
+		sizeMB := float64(info.AssetSize) / (1024 * 1024)
+		fmt.Printf("匹配安装包    ：%s（%.2f MB）\n", th.Path(info.AssetName), sizeMB)
+	} else {
+		fmt.Printf("匹配安装包    ：%s\n", th.Path(info.AssetName))
+	}
+	fmt.Printf("发布页面      ：%s\n", th.URL(info.ReleaseURL))
+	if *checkOnly {
+		fmt.Printf("\n运行 %s 即可自动下载、校验 SHA256 并更新。\n", th.Cmd("shtech-connect update"))
+		return 0
+	}
+	if !*yes {
+		if !term.IsTerminal(int(os.Stdin.Fd())) {
+			fmt.Fprintf(os.Stderr, "%s 非交互终端请添加 --yes 参数确认更新。\n", eth.LevelTag("ERR"))
+			return 2
+		}
+		fmt.Print(th.Key("\n是否立即下载、校验 SHA256 并替换当前程序？[y/N]："))
+		ans, _ := bufio.NewReader(os.Stdin).ReadString('\n')
+		ans = strings.ToLower(strings.TrimSpace(ans))
+		if ans != "y" && ans != "yes" {
+			fmt.Println(th.Dim("已取消更新。"))
+			return 0
+		}
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%s 获取当前程序路径失败：%v\n", eth.LevelTag("ERR"), err)
+		return 1
+	}
+	fmt.Println(th.Dim("正在下载安装包与 SHA256SUMS.txt 并校验完整性..."))
+	uctx, ucancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer ucancel()
+	if err := cli.Apply(uctx, info, exe); err != nil {
+		fmt.Fprintf(os.Stderr, "%s 更新失败：%s\n", eth.LevelTag("ERR"), eth.Err(err.Error()))
+		fmt.Fprintf(os.Stderr, "手动下载地址：%s\n", eth.URL(info.ReleaseURL))
+		return 1
+	}
+	fmt.Printf("%s 已成功更新至 %s（路径：%s）。\n", th.LevelTag("OK"), th.OK(info.LatestVersion), th.Path(exe))
+	fmt.Printf("下一步：如后台正在运行，请执行 %s 后重新启动以使用新版本。\n", th.Cmd("shtech-connect stop"))
 	return 0
 }

@@ -162,6 +162,7 @@ shtech-connect clash snippet --os windows
 | `shtech-connect autostart on\|off\|status [--proxy auto\|global\|off]` | 管理当前用户登录自启（macOS LaunchAgent / Windows `HKCU\...\Run`） |
 | `shtech-connect clash status\|snippet\|apply [--os darwin\|windows\|linux] [--dry-run]` | 检查、生成或安全更新 Clash Verge Rev 的 `Script.js` |
 | `shtech-connect export-clash-rules [--output FILE] [--state-dir DIR]` | 将缓存的服务端域名清单导出为 Clash `rule-provider` YAML |
+| `shtech-connect update [--check] [--yes]` | 从 GitHub Releases 检查更新、校验 `SHA256SUMS.txt` 并原子替换当前可执行文件 |
 | `shtech-connect version` | 显示版本号、提交哈希与构建时间 |
 | `shtech-connect help` | 显示帮助信息 |
 
@@ -201,6 +202,7 @@ shtech-connect clash snippet --os windows
   "relogin_cooldown_sec": 300,
   "proxy_mode": "auto",
   "auto_trust": true,
+  "check_updates": true,
   "debug": false
 }
 ```

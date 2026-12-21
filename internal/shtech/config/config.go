@@ -65,6 +65,7 @@ type Config struct {
 	ReloginCooldownSec int       `json:"relogin_cooldown_sec"`
 	ProxyMode          ProxyMode `json:"proxy_mode"`
 	AutoTrust          bool      `json:"auto_trust"`
+	CheckUpdates       bool      `json:"check_updates"`
 	Debug              bool      `json:"debug"`
 	StateDir           string    `json:"-"`
 }
@@ -87,6 +88,7 @@ func Default() Config {
 		ReloginCooldownSec: DefaultReloginCooldown,
 		ProxyMode:          ProxyModeAuto,
 		AutoTrust:          true,
+		CheckUpdates:       true,
 		StateDir:           DefaultStateDir(),
 	}
 }
