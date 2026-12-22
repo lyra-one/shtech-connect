@@ -63,8 +63,12 @@ func TestPathHintAndStartGuideWithCmd(t *testing.T) {
 	if !strings.Contains(winHint, `.\shtech-connect.exe stop`) || !strings.Contains(winHint, "PATH") {
 		t.Fatalf("unexpected Windows hint: %q", winHint)
 	}
+	winDirHint := PathHint("windows", false, `C:\Users\demo\shtech-connect.exe`)
+	if !strings.Contains(winDirHint, `cd "C:\Users\demo"`) || !strings.Contains(winDirHint, `.\shtech-connect.exe`) {
+		t.Fatalf("unexpected Windows dir hint: %q", winDirHint)
+	}
 	unixHint := PathHint("darwin", false, "/tmp/demo/shtech-connect")
-	if !strings.Contains(unixHint, "./shtech-connect") || !strings.Contains(unixHint, "/tmp/demo") {
+	if !strings.Contains(unixHint, `cd "/tmp/demo"`) || !strings.Contains(unixHint, "./shtech-connect") {
 		t.Fatalf("unexpected Unix hint: %q", unixHint)
 	}
 	guide := New(false).StartGuideWithCmd(`.\shtech-connect.exe`, "127.0.0.1:11081", "127.0.0.1:11080", "auto", `C:\log\events.jsonl`)

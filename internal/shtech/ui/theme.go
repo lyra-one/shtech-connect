@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -217,17 +218,33 @@ func InvokeCommand(exePath string) (string, bool) {
 	return FormatInvokeCommand(runtime.GOOS, false, exeName), false
 }
 
+// splitDirBase splits exePath using the separator conventions of goos rather than
+// the host OS, keeping PathHint deterministic across platforms and tests.
+func splitDirBase(goos, exePath string) (dir, base string) {
+	if exePath == "" {
+		return "", ""
+	}
+	if goos == "windows" {
+		norm := strings.ReplaceAll(exePath, `\`, "/")
+		idx := strings.LastIndex(norm, "/")
+		if idx < 0 {
+			return "", exePath
+		}
+		d := exePath[:idx]
+		if len(d) == 2 && d[1] == ':' {
+			d += `\`
+		}
+		return d, exePath[idx+1:]
+	}
+	return path.Dir(exePath), path.Base(exePath)
+}
+
 // PathHint returns a short hint explaining how to run the binary when it is not on PATH.
 func PathHint(goos string, inPath bool, exePath string) string {
 	if inPath {
 		return ""
 	}
-	exeName := ""
-	dir := ""
-	if exePath != "" {
-		exeName = filepath.Base(exePath)
-		dir = filepath.Dir(exePath)
-	}
+	dir, exeName := splitDirBase(goos, exePath)
 	cmd := FormatInvokeCommand(goos, false, exeName)
 	if goos == "windows" {
 		if dir != "" && dir != "." {
