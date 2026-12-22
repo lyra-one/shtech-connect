@@ -4,6 +4,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
 	"strings"
 
 	"golang.org/x/term"
@@ -151,19 +154,94 @@ func (t Theme) Banner(version, subtitle string) string {
 
 // StartGuide returns concise operator steps printed to stdout at startup.
 func (t Theme) StartGuide(httpBind, socksBind, proxyMode, logPath string) string {
+	return t.StartGuideWithCmd("shtech-connect", httpBind, socksBind, proxyMode, logPath)
+}
+
+// StartGuideWithCmd renders startup operator steps using cmd as the CLI invocation prefix.
+func (t Theme) StartGuideWithCmd(cmd, httpBind, socksBind, proxyMode, logPath string) string {
+	if cmd == "" {
+		cmd = "shtech-connect"
+	}
 	var b strings.Builder
 	b.WriteString(t.Key("快速操作指引") + "\n")
 	b.WriteString(fmt.Sprintf("  %s 本地代理  HTTP %s | SOCKS5 %s（策略：%s）\n",
 		t.Accent("1."), t.URL("http://"+httpBind), t.URL("socks5://"+socksBind), t.Bold(proxyMode)))
 	b.WriteString(fmt.Sprintf("  %s 查看状态  %s   环境体检  %s\n",
-		t.Accent("2."), t.Cmd("shtech-connect status"), t.Cmd("shtech-connect doctor")))
+		t.Accent("2."), t.Cmd(cmd+" status"), t.Cmd(cmd+" doctor")))
 	b.WriteString(fmt.Sprintf("  %s 查错日志  %s\n",
-		t.Accent("3."), t.Cmd("shtech-connect logs --level warn --tail 50")))
+		t.Accent("3."), t.Cmd(cmd+" logs --level warn --tail 50")))
 	b.WriteString(fmt.Sprintf("  %s 授信设备  %s  （首次短信登录后自动尝试绑定）\n",
-		t.Accent("4."), t.Cmd("shtech-connect trust status")))
+		t.Accent("4."), t.Cmd(cmd+" trust status")))
 	b.WriteString(fmt.Sprintf("  %s 优雅停止  按 %s 或另开终端运行 %s（自动恢复系统代理）\n",
-		t.Accent("5."), t.Bold("Ctrl+C"), t.Cmd("shtech-connect stop")))
+		t.Accent("5."), t.Bold("Ctrl+C"), t.Cmd(cmd+" stop")))
 	b.WriteString(fmt.Sprintf("  %s 日志文件  %s\n", t.Accent("•"), t.Path(logPath)))
 	b.WriteString(t.Rule() + "\n")
 	return b.String()
+}
+
+// FormatInvokeCommand returns how the user should invoke this CLI from a shell.
+// When shtech-connect is resolvable via PATH it returns "shtech-connect";
+// otherwise it returns a relative invocation (".\shtech-connect.exe" on Windows,
+// "./shtech-connect" on Unix).
+func FormatInvokeCommand(goos string, inPath bool, exeName string) string {
+	if inPath {
+		return "shtech-connect"
+	}
+	name := "shtech-connect"
+	if goos == "windows" {
+		name = "shtech-connect.exe"
+	}
+	trimmed := strings.TrimSpace(exeName)
+	lower := strings.ToLower(trimmed)
+	if trimmed != "" && trimmed != "." && strings.Contains(lower, "shtech-connect") &&
+		!strings.HasSuffix(lower, ".test") && !strings.HasSuffix(lower, ".test.exe") {
+		name = trimmed
+	}
+	if goos == "windows" {
+		return `.\` + name
+	}
+	return "./" + name
+}
+
+// InvokeCommand checks whether "shtech-connect" is resolvable via PATH (ignoring
+// current-directory hits that PowerShell refuses to run) and returns the best
+// command prefix to print in hints.
+func InvokeCommand(exePath string) (string, bool) {
+	if _, err := exec.LookPath("shtech-connect"); err == nil {
+		return "shtech-connect", true
+	}
+	exeName := ""
+	if exePath != "" {
+		exeName = filepath.Base(exePath)
+	}
+	return FormatInvokeCommand(runtime.GOOS, false, exeName), false
+}
+
+// PathHint returns a short hint explaining how to run the binary when it is not on PATH.
+func PathHint(goos string, inPath bool, exePath string) string {
+	if inPath {
+		return ""
+	}
+	exeName := ""
+	dir := ""
+	if exePath != "" {
+		exeName = filepath.Base(exePath)
+		dir = filepath.Dir(exePath)
+	}
+	cmd := FormatInvokeCommand(goos, false, exeName)
+	if goos == "windows" {
+		if dir != "" && dir != "." {
+			return fmt.Sprintf("PowerShell 提示：当前未将 shtech-connect 加入 PATH；请先执行 cd \"%s\" 再运行 %s（如 %s stop），或按 README 加入用户 PATH。", dir, cmd, cmd)
+		}
+		return fmt.Sprintf("PowerShell 提示：当前未将 shtech-connect 加入 PATH；请进入解压目录后使用 %s（如 %s stop），或按 README 加入用户 PATH。", cmd, cmd)
+	}
+	if dir != "" && dir != "." {
+		return fmt.Sprintf("提示：当前未将 shtech-connect 加入 PATH；请先执行 cd %q 再运行 %s，或安装到 ~/.local/bin。", dir, cmd)
+	}
+	return fmt.Sprintf("提示：当前未将 shtech-connect 加入 PATH；请使用 %s，或安装到 ~/.local/bin。", cmd)
+}
+
+// CurrentPathHint formats PathHint for the current runtime.GOOS.
+func CurrentPathHint(exePath string, inPath bool) string {
+	return PathHint(runtime.GOOS, inPath, exePath)
 }

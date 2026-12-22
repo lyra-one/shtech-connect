@@ -30,3 +30,45 @@ func TestThemeColoredModeUsesAndResetsANSI(t *testing.T) {
 		t.Fatal("expected colored WARN tag")
 	}
 }
+
+func TestFormatInvokeCommand(t *testing.T) {
+	cases := []struct {
+		goos    string
+		inPath  bool
+		exeName string
+		want    string
+	}{
+		{"windows", true, "shtech-connect.exe", "shtech-connect"},
+		{"windows", false, "", `.\shtech-connect.exe`},
+		{"windows", false, "shtech-connect.exe", `.\shtech-connect.exe`},
+		{"windows", false, "shtech-connect-windows-amd64.exe", `.\shtech-connect-windows-amd64.exe`},
+		{"windows", false, "main.exe", `.\shtech-connect.exe`},
+		{"windows", false, "shtech-connect.test.exe", `.\shtech-connect.exe`},
+		{"darwin", true, "shtech-connect", "shtech-connect"},
+		{"darwin", false, "", "./shtech-connect"},
+		{"linux", false, "shtech-connect-linux-amd64", "./shtech-connect-linux-amd64"},
+	}
+	for _, tc := range cases {
+		if got := FormatInvokeCommand(tc.goos, tc.inPath, tc.exeName); got != tc.want {
+			t.Errorf("FormatInvokeCommand(%q, %v, %q) = %q, want %q", tc.goos, tc.inPath, tc.exeName, got, tc.want)
+		}
+	}
+}
+
+func TestPathHintAndStartGuideWithCmd(t *testing.T) {
+	if got := PathHint("windows", true, `C:\bin\shtech-connect.exe`); got != "" {
+		t.Fatalf("expected empty hint when on PATH, got %q", got)
+	}
+	winHint := PathHint("windows", false, "")
+	if !strings.Contains(winHint, `.\shtech-connect.exe stop`) || !strings.Contains(winHint, "PATH") {
+		t.Fatalf("unexpected Windows hint: %q", winHint)
+	}
+	unixHint := PathHint("darwin", false, "/tmp/demo/shtech-connect")
+	if !strings.Contains(unixHint, "./shtech-connect") || !strings.Contains(unixHint, "/tmp/demo") {
+		t.Fatalf("unexpected Unix hint: %q", unixHint)
+	}
+	guide := New(false).StartGuideWithCmd(`.\shtech-connect.exe`, "127.0.0.1:11081", "127.0.0.1:11080", "auto", `C:\log\events.jsonl`)
+	if !strings.Contains(guide, `.\shtech-connect.exe status`) || !strings.Contains(guide, `.\shtech-connect.exe stop`) {
+		t.Fatalf("StartGuideWithCmd did not propagate prefix:\n%s", guide)
+	}
+}

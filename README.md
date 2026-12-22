@@ -81,10 +81,28 @@ shasum -a 256 -c <(grep darwin-arm64 SHA256SUMS.txt)
 
 **Windows（PowerShell）**
 
+便携压缩包不会自动修改系统 `PATH`。推荐解压到固定目录并加入当前用户 `PATH`（免管理员权限，新开 PowerShell 窗口后生效）：
+
 ```powershell
-Expand-Archive shtech-connect-windows-amd64.zip -DestinationPath .\shtech-connect
+$binDir = "$env:LOCALAPPDATA\Programs\shtech-connect"
+Expand-Archive shtech-connect-windows-amd64.zip -DestinationPath $binDir -Force
 Get-FileHash shtech-connect-windows-amd64.zip -Algorithm SHA256
-# 与 SHA256SUMS.txt 中对应条目核对后，将 shtech-connect.exe 放入 PATH 或固定目录
+# 与 SHA256SUMS.txt 中对应条目核对无误后，将安装目录加入当前用户 PATH：
+$userPath = [Environment]::GetEnvironmentVariable("Path", "User")
+$parts = @($userPath -split ';' | Where-Object { $_ })
+if (-not ($parts | Where-Object { $_.TrimEnd('\') -ieq $binDir })) {
+    [Environment]::SetEnvironmentVariable("Path", (($parts + $binDir) -join ';'), "User")
+}
+# 重新打开 PowerShell 后可验证：
+Get-Command shtech-connect
+```
+
+若不想修改 `PATH`，也可以直接进入解压目录，在 PowerShell 中加上 `.\` 前缀运行（PowerShell 出于安全策略不会在当前目录直接查找裸命令名）：
+
+```powershell
+cd .\shtech-connect
+.\shtech-connect.exe start --proxy auto
+.\shtech-connect.exe stop
 ```
 
 **从源码构建**（需要 Go 1.25.6+）
@@ -119,6 +137,8 @@ shtech-connect autostart on --proxy auto
 # 6. 停止服务并恢复先前的系统代理设置
 shtech-connect stop
 ```
+
+> **Windows PowerShell 提示**：如果尚未将安装目录加入用户 `PATH`，请先进入解压目录并使用 `.\shtech-connect.exe`（例如 `.\shtech-connect.exe stop`），否则会提示 `CommandNotFoundException`。
 
 ## 网络模式与 Clash 共存
 
@@ -235,6 +255,18 @@ shtech-connect clash snippet --os windows
 - `secondary_dns`（默认 `223.5.5.5`）仅在隧道内校内主 DNS 解析失败时作为直连公网回退使用。
 - 会话缓存与本机控制令牌文件权限设为 `0600`，`runtime.json` 中的令牌不会在 `/status` HTTP 响应中回显。
 - 仓库与 Release 不包含任何账号、凭据或会话文件。
+
+## 常见问题（FAQ）
+
+### Windows PowerShell 提示 “无法将项识别为 cmdlet”（`CommandNotFoundException`）
+
+Release 提供的是免安装单文件压缩包，解压后不会自动注册到 `PATH`；同时 PowerShell 出于安全策略默认不会从当前目录（`.`）查找可执行文件，因此直接输入 `shtech-connect stop` 会报 `ObjectNotFound` / `CommandNotFoundException`。
+
+排查与解决：
+
+1. 确认是否已在 `PATH` 中：`Get-Command shtech-connect` 或 `where.exe shtech-connect`。
+2. **临时运行**：在解压目录内改用 `.\shtech-connect.exe stop`（带上 `.\` 前缀与 `.exe`）。
+3. **永久免前缀**：按上方 [安装 → Windows（PowerShell）](#安装) 步骤将 `shtech-connect.exe` 所在目录加入当前用户 `PATH`，然后**重新打开 PowerShell 窗口**。
 
 ## 与上游的差异
 

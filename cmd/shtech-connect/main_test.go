@@ -23,3 +23,10 @@ func TestFormatStartErrorHint(t *testing.T) {
 		}
 	}
 }
+
+func TestFormatStartErrorHintWithCmd(t *testing.T) {
+	got := formatStartErrorHintWithCmd("another shtech-connect instance is already running", `.\shtech-connect.exe`)
+	if !strings.Contains(got, `.\shtech-connect.exe status`) || !strings.Contains(got, `.\shtech-connect.exe stop`) {
+		t.Fatalf("expected custom Windows prefix in hint, got:\n%s", got)
+	}
+}

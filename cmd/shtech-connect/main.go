@@ -77,38 +77,51 @@ func waitExitIfStandalone(exitCode int, logPath string) {
 	_, _ = bufio.NewReader(os.Stdin).ReadString('\n')
 }
 
+func currentCLI() (cmd string, exePath string, inPath bool) {
+	exePath, _ = os.Executable()
+	cmd, inPath = ui.InvokeCommand(exePath)
+	return cmd, exePath, inPath
+}
+
 func formatStartErrorHint(errMsg string) string {
+	return formatStartErrorHintWithCmd(errMsg, "shtech-connect")
+}
+
+func formatStartErrorHintWithCmd(errMsg, cli string) string {
+	if cli == "" {
+		cli = "shtech-connect"
+	}
 	switch {
 	case strings.Contains(errMsg, "CAPTCHA_REQUIRED"):
 		return strings.Join([]string{
 			"处理步骤：",
 			"  1. 先在浏览器打开上方 https://ids.shanghaitech.edu.cn/... 链接并完成一次图形验证码登录。",
-			"  2. 确认账号密码无误后，再重新运行 shtech-connect（请勿短时间连续重试）。",
+			fmt.Sprintf("  2. 确认账号密码无误后，再重新运行 %s（请勿短时间连续重试）。", cli),
 		}, "\n")
 	case strings.Contains(errMsg, "CAS_AUTH_FAILED"):
 		return strings.Join([]string{
 			"处理步骤：",
 			"  1. 先在浏览器打开 https://ids.shanghaitech.edu.cn 确认学号与密码正确且未锁定。",
-			"  2. 如曾保存旧凭据，运行 shtech-connect logout 清除后再运行 shtech-connect login。",
-			"  3. 重新启动 shtech-connect start --proxy auto。",
+			fmt.Sprintf("  2. 如曾保存旧凭据，运行 %s logout 清除后再运行 %s login。", cli, cli),
+			fmt.Sprintf("  3. 重新启动 %s start --proxy auto。", cli),
 		}, "\n")
 	case strings.Contains(errMsg, "AUTH_NO_CREDENTIALS"):
 		return strings.Join([]string{
 			"处理步骤：",
-			"  1. 运行 shtech-connect login 保存学号与密码，或在终端交互运行 shtech-connect start。",
+			fmt.Sprintf("  1. 运行 %s login 保存学号与密码，或在终端交互运行 %s start。", cli, cli),
 			"  2. 自动化/Linux 环境也可设置环境变量 SHTECH_USERNAME / SHTECH_PASSWORD。",
 		}, "\n")
 	case strings.Contains(errMsg, "already running"):
 		return strings.Join([]string{
 			"处理步骤：",
-			"  1. 运行 shtech-connect status 查看当前运行实例。",
-			"  2. 如需重启，先运行 shtech-connect stop 再启动。",
+			fmt.Sprintf("  1. 运行 %s status 查看当前运行实例。", cli),
+			fmt.Sprintf("  2. 如需重启，先运行 %s stop 再启动。", cli),
 		}, "\n")
 	default:
 		return strings.Join([]string{
 			"处理步骤：",
-			"  1. 运行 shtech-connect doctor 逐项检查网关、DNS、凭据与 Clash 规则。",
-			"  2. 运行 shtech-connect logs --level warn --tail 50 查看详细错误记录。",
+			fmt.Sprintf("  1. 运行 %s doctor 逐项检查网关、DNS、凭据与 Clash 规则。", cli),
+			fmt.Sprintf("  2. 运行 %s logs --level warn --tail 50 查看详细错误记录。", cli),
 		}, "\n")
 	}
 }
@@ -167,12 +180,17 @@ func runWithLogPath(args []string) (int, string) {
 
 func printUsage() {
 	th := ui.Stdout()
+	cli, exePath, inPath := currentCLI()
 	fmt.Print(th.Banner(version, "上海科技大学 aTrust 单文件 CLI（基于 zju-connect v1.3.1）"))
+	if hint := ui.CurrentPathHint(exePath, inPath); hint != "" {
+		fmt.Println(th.Dim(hint))
+		fmt.Println()
+	}
 	fmt.Println(th.Key("首次使用步骤："))
-	fmt.Printf("  %s %s  — 加密保存学号与密码（Windows DPAPI / macOS Keychain）\n", th.Accent("1."), th.Cmd("shtech-connect login"))
-	fmt.Printf("  %s %s  — 鉴权后转入后台无窗常驻（加 --foreground 可前台运行）\n", th.Accent("2."), th.Cmd("shtech-connect start --proxy auto"))
-	fmt.Printf("  %s %s  — 查看隧道、节点、代理与 Clash 状态\n", th.Accent("3."), th.Cmd("shtech-connect status"))
-	fmt.Printf("  %s %s  — 优雅停止并自动恢复先前系统代理\n\n", th.Accent("4."), th.Cmd("shtech-connect stop"))
+	fmt.Printf("  %s %s  — 加密保存学号与密码（Windows DPAPI / macOS Keychain）\n", th.Accent("1."), th.Cmd(cli+" login"))
+	fmt.Printf("  %s %s  — 鉴权后转入后台无窗常驻（加 --foreground 可前台运行）\n", th.Accent("2."), th.Cmd(cli+" start --proxy auto"))
+	fmt.Printf("  %s %s  — 查看隧道、节点、代理与 Clash 状态\n", th.Accent("3."), th.Cmd(cli+" status"))
+	fmt.Printf("  %s %s  — 优雅停止并自动恢复先前系统代理\n\n", th.Accent("4."), th.Cmd(cli+" stop"))
 
 	fmt.Println(th.Key("命令参考："))
 	cmds := [][2]string{
@@ -279,9 +297,13 @@ func cmdStartWithLogPath(args []string) (int, string) {
 
 	th := ui.Stdout()
 	eth := ui.Stderr()
+	cli, exePathHint, inPath := currentCLI()
 	fmt.Print(th.Banner(version, "上海科技大学 aTrust 单文件 CLI"))
 	if *foreground {
-		fmt.Print(th.StartGuide(cfg.HTTPBind, cfg.SocksBind, string(cfg.ProxyMode), logPath))
+		fmt.Print(th.StartGuideWithCmd(cli, cfg.HTTPBind, cfg.SocksBind, string(cfg.ProxyMode), logPath))
+		if hint := ui.CurrentPathHint(exePathHint, inPath); hint != "" {
+			fmt.Println(th.Dim(hint))
+		}
 	} else {
 		fmt.Printf("%s %s（完成后将转入后台无窗常驻；前台模式加 %s）\n",
 			th.Info("[INFO]"), th.Dim("日志文件："+logPath), th.Cmd("--foreground"))
@@ -356,7 +378,8 @@ func cmdStartWithLogPath(args []string) (int, string) {
 		}
 		logger.Info("updater", "update_applied", fmt.Sprintf("updated %s -> %s", version, ur.info.LatestVersion))
 		if afterDaemonSpawn {
-			fmt.Printf("%s 已更新至 %s！下次运行 %s 生效。\n", th.LevelTag("OK"), th.OK(ur.info.LatestVersion), th.Cmd("shtech-connect stop && shtech-connect start"))
+			fmt.Printf("%s 已更新至 %s！下次先运行 %s，再运行 %s 生效。\n",
+				th.LevelTag("OK"), th.OK(ur.info.LatestVersion), th.Cmd(cli+" stop"), th.Cmd(cli+" start"))
 		} else {
 			fmt.Printf("%s 已更新至 %s！重新启动 shtech-connect 即可使用新版本。\n", th.LevelTag("OK"), th.OK(ur.info.LatestVersion))
 		}
@@ -371,7 +394,10 @@ func cmdStartWithLogPath(args []string) (int, string) {
 				fmt.Printf("%s shtech-connect 已在后台运行（PID=%s 状态=%s 版本=%s）\n",
 					th.LevelTag("OK"), th.Bold(fmt.Sprint(live.PID)), th.StateText(live.State), th.Accent(live.Version))
 				fmt.Printf("  本地代理：HTTP %s | SOCKS5 %s\n", th.URL("http://"+live.HTTPBind), th.URL("socks5://"+live.SocksBind))
-				fmt.Printf("  管理命令：%s  |  %s\n", th.Cmd("shtech-connect status"), th.Cmd("shtech-connect stop"))
+				fmt.Printf("  管理命令：%s  |  %s\n", th.Cmd(cli+" status"), th.Cmd(cli+" stop"))
+				if hint := ui.CurrentPathHint(exePathHint, inPath); hint != "" {
+					fmt.Printf("  %s\n", th.Dim(hint))
+				}
 				promptUpdate(0, true)
 				if !*noPause && pauseCheck() {
 					fmt.Fprint(os.Stderr, "\n按回车键关闭窗口...")
@@ -385,7 +411,10 @@ func cmdStartWithLogPath(args []string) (int, string) {
 		if err := eng.PreflightAuth(ctx); err != nil {
 			redacted := obs.Redact(err.Error())
 			fmt.Fprintf(os.Stderr, "\n%s %s\n", eth.LevelTag("ERR"), eth.Err("启动前认证失败："+redacted))
-			fmt.Fprintf(os.Stderr, "%s\n", eth.Accent(formatStartErrorHint(redacted)))
+			fmt.Fprintf(os.Stderr, "%s\n", eth.Accent(formatStartErrorHintWithCmd(redacted, cli)))
+			if hint := ui.CurrentPathHint(exePathHint, inPath); hint != "" {
+				fmt.Fprintf(os.Stderr, "%s\n", eth.Dim(hint))
+			}
 			fmt.Fprintf(os.Stderr, "%s %s\n", eth.Key("可追溯日志："), eth.Path(logPath))
 			promptUpdate(1500*time.Millisecond, false)
 			if !*noPause {
@@ -472,8 +501,11 @@ func cmdStartWithLogPath(args []string) (int, string) {
 			fmt.Printf("  网关节点：%s\n", th.URL(strings.Join(pairs, ", ")))
 		}
 		fmt.Printf("  常用命令：%s  |  %s  |  %s  |  %s\n",
-			th.Cmd("shtech-connect status"), th.Cmd("shtech-connect doctor"),
-			th.Cmd("shtech-connect logs --level warn"), th.Cmd("shtech-connect stop"))
+			th.Cmd(cli+" status"), th.Cmd(cli+" doctor"),
+			th.Cmd(cli+" logs --level warn"), th.Cmd(cli+" stop"))
+		if hint := ui.CurrentPathHint(exePathHint, inPath); hint != "" {
+			fmt.Printf("  %s\n", th.Dim(hint))
+		}
 		fmt.Printf("  日志文件：%s\n", th.Path(logPath))
 		fmt.Println(th.Dim("  现在可以安全关闭本窗口，VPN 将继续在后台运行。"))
 		fmt.Println(th.Rule())
@@ -492,7 +524,10 @@ func cmdStartWithLogPath(args []string) (int, string) {
 		exitCode = 1
 		redacted := obs.Redact(runErr.Error())
 		fmt.Fprintf(os.Stderr, "\n%s %s\n", eth.LevelTag("ERR"), eth.Err("启动失败："+redacted))
-		fmt.Fprintf(os.Stderr, "%s\n", eth.Accent(formatStartErrorHint(redacted)))
+		fmt.Fprintf(os.Stderr, "%s\n", eth.Accent(formatStartErrorHintWithCmd(redacted, cli)))
+		if hint := ui.CurrentPathHint(exePathHint, inPath); hint != "" {
+			fmt.Fprintf(os.Stderr, "%s\n", eth.Dim(hint))
+		}
 		fmt.Fprintf(os.Stderr, "%s %s\n", eth.Key("可追溯日志："), eth.Path(logPath))
 	}
 
@@ -661,6 +696,7 @@ func cmdDoctor(args []string) int {
 		return 1
 	}
 	th := ui.Stdout()
+	cli, _, _ := currentCLI()
 	fmt.Print(th.Banner(version, "环境与连通性体检"))
 	passes, warnings, failures := 0, 0, 0
 	report := func(status, name, detail string) {
@@ -679,7 +715,7 @@ func cmdDoctor(args []string) int {
 	if c, err := cred.Load(cfg.StateDir); err == nil {
 		report("PASS", "登录凭据", "已配置（来源："+c.Source+"）")
 	} else {
-		report("WARN", "登录凭据", "尚未保存（请运行 shtech-connect login）")
+		report("WARN", "登录凭据", fmt.Sprintf("尚未保存（请运行 %s login）", cli))
 	}
 
 	checkTCP := func(name, addr string) {
@@ -706,7 +742,7 @@ func cmdDoctor(args []string) int {
 	exe, _ := os.Executable()
 	cs := clash.Inspect(filepath.Base(exe))
 	if cs.Running && (!cs.HasProcessDir || !cs.HasAuthCIDR || !cs.HasVPNRule || !cs.HasIDSRule) {
-		report("WARN", "Clash 规则", cs.Summary+"（修复：shtech-connect clash apply 或 shtech-connect clash snippet）")
+		report("WARN", "Clash 规则", fmt.Sprintf("%s（修复：%s clash apply 或 %s clash snippet）", cs.Summary, cli, cli))
 	} else {
 		report("PASS", "Clash 规则", cs.Summary)
 	}
@@ -718,7 +754,7 @@ func cmdDoctor(args []string) int {
 		}
 		_, rtErr := runtime.ReadInfo(cfg.RuntimeFile())
 		if sp.Enabled && sp.Server == cfg.HTTPBind && rtErr != nil {
-			report("FAIL", "系统代理", fmt.Sprintf("检测到残留系统代理 %s 但无运行实例（修复：运行 shtech-connect stop 立即恢复网络）", sp.Server))
+			report("FAIL", "系统代理", fmt.Sprintf("检测到残留系统代理 %s 但无运行实例（修复：运行 %s stop 立即恢复网络）", sp.Server, cli))
 		} else {
 			report("PASS", "系统代理", fmt.Sprintf("已启用=%s 地址=%q", enabled, sp.Server))
 		}
@@ -843,8 +879,9 @@ func cmdLogin(args []string) int {
 		fmt.Fprintf(os.Stderr, "[ERR] 保存凭据失败：%v\n", err)
 		return 1
 	}
+	cli, _, _ := currentCLI()
 	fmt.Printf("%s 凭据已安全保存至：%s\n", ui.Stdout().LevelTag("OK"), ui.Stdout().Path(location))
-	fmt.Printf("下一步：运行 %s 启动连接。\n", ui.Stdout().Cmd("shtech-connect start --proxy auto"))
+	fmt.Printf("下一步：运行 %s 启动连接。\n", ui.Stdout().Cmd(cli+" start --proxy auto"))
 	return 0
 }
 
@@ -1196,7 +1233,8 @@ func cmdUpdate(args []string) int {
 	}
 	fmt.Printf("发布页面      ：%s\n", th.URL(info.ReleaseURL))
 	if *checkOnly {
-		fmt.Printf("\n运行 %s 即可自动下载、校验 SHA256 并更新。\n", th.Cmd("shtech-connect update"))
+		cmdName, _, _ := currentCLI()
+		fmt.Printf("\n运行 %s 即可自动下载、校验 SHA256 并更新。\n", th.Cmd(cmdName+" update"))
 		return 0
 	}
 	if !*yes {
@@ -1225,8 +1263,9 @@ func cmdUpdate(args []string) int {
 		fmt.Fprintf(os.Stderr, "手动下载地址：%s\n", eth.URL(info.ReleaseURL))
 		return 1
 	}
+	cmdName, _, _ := currentCLI()
 	fmt.Printf("%s 已成功更新至 %s（路径：%s）。\n", th.LevelTag("OK"), th.OK(info.LatestVersion), th.Path(exe))
-	fmt.Printf("下一步：如后台正在运行，请执行 %s 后重新启动以使用新版本。\n", th.Cmd("shtech-connect stop"))
+	fmt.Printf("下一步：如后台正在运行，请执行 %s 后重新启动以使用新版本。\n", th.Cmd(cmdName+" stop"))
 	return 0
 }
 
