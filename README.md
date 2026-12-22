@@ -144,12 +144,18 @@ shtech-connect stop
 
 ### 无 Clash 环境
 
-推荐默认配置（`--proxy auto`），无需手动维护任何分流规则：
+推荐默认配置（`--proxy auto`），**默认不再启用全局系统代理**，而是自动配置本地 **PAC 智能分流**（`http://127.0.0.1:11082/proxy.pac`）：
 
-1. 启动后自动将系统 HTTP 代理指向 `127.0.0.1:11081`，绕过列表为 `localhost;127.*;ids.shanghaitech.edu.cn;vpn.shanghaitech.edu.cn;<local>`。
-2. 遵循系统代理的浏览器（Chrome、Edge 等）会自动将请求送入 `shtech-connect`；Firefox 需确认启用「使用系统代理设置」。
-3. 客户端按 aTrust 服务端下发的资源清单（域名规则与 IP 段规则）自动分流：校内资源与已纳入清单的科研数据库走 VPN，其余流量直连。
-4. 执行 `shtech-connect stop` 或收到终止信号时自动还原原有系统代理。
+1. 仅以下流量走 `shtech-connect`（`127.0.0.1:11081`），其余网站全部 `DIRECT` 直连且**不执行 `dnsResolve`**：
+   - `shanghaitech.edu.cn` 及子域名（`ids`、`vpn` 登录/网关入口始终 `DIRECT`）；
+   - 校园网与 aTrust 下发的 IPv4 网段（默认含 `10.13.0.0/16`、`10.15.0.0/16`、`10.19.0.0/16`，自动剔除 `0.0.0.0/0`、`127.0.0.0/8` 与网关 IP）；
+   - 服务端下发的**具体域名**（自动过滤 `.com`、`.org`、`.gov`、`.cn`、`.net` 等泛顶级域，防止 PAC 退化为变相全局代理）；
+   - 内置常见**需校园网授权的科研期刊、出版社与学术数据库域名**（IEEE、ACM、Nature、Science、Elsevier/ScienceDirect、Springer、Wiley、Taylor & Francis、Sage、Cambridge、OUP、APS、AIP、IOP、ACS、RSC、Cell、Lancet、NEJM、BMJ、JSTOR、Web of Science、Scopus、CNKI、万方、维普等）；
+   - 用户在 `config.json` 中通过 `custom_proxy_domains` 追加的自定义域名（可通过 `custom_direct_domains` 强制直连，或 `disable_builtin_academic_domains: true` 关闭内置期刊列表）。
+2. 遵循系统代理的浏览器（Chrome、Edge、Safari 等）会自动加载 PAC；Firefox 需确认启用「使用系统代理设置」。命令行工具（`curl`、`git`、`ssh`）不解析 PAC，可按需使用本地 `127.0.0.1:11080`（SOCKS5）/ `127.0.0.1:11081`（HTTP）或显式指定 `--proxy global`。
+3. 如确实需要全部流量经由本地 HTTP 代理（交由服务端原始清单分流），可显式传入 `--proxy global`。
+4. 执行 `shtech-connect stop`、关闭窗口或进程异常退出时，守护进程 `proxy-guard` 会自动还原原有系统代理与 PAC 设置。
+5. 可随时运行 `shtech-connect pac` 查看当前规则汇总（加 `--print` 打印完整脚本、`--json` 查看明细、`--output proxy.pac` 导出文件）。
 
 ### 与 Clash 共存（尤其是 TUN 模式）
 
@@ -185,25 +191,27 @@ shtech-connect clash snippet --os windows
 
 | 策略 | 行为 |
 | --- | --- |
-| `auto`（默认） | 未检测到 Clash/mihomo 运行时自动启用系统 HTTP 代理 `127.0.0.1:11081`；检测到 Clash 时保持系统代理不变 |
-| `global` | 无论 Clash 是否运行，强制将系统 HTTP 代理指向 `127.0.0.1:11081`（客户端内部仍按服务端清单分流） |
-| `off` | 不修改系统代理，仅监听本地 `127.0.0.1:11080`（SOCKS5）与 `127.0.0.1:11081`（HTTP） |
+| `auto`（默认） | 未检测到 Clash/mihomo 运行时自动启用 **PAC 智能分流**（`http://127.0.0.1:11082/proxy.pac`，不设全局代理）；检测到 Clash 时保持系统代理不变 |
+| `pac` | 无论 Clash 是否运行，强制启用 **PAC 智能分流**（仅校园网 IP、上科大域名、具体服务端域名、科研期刊与自定义域名走代理，其余 `DIRECT`） |
+| `global` | **显式全局选项**：强制将系统 HTTP/HTTPS 代理指向 `127.0.0.1:11081`（内部仍按服务端原始清单分流） |
+| `off` | 不修改系统代理，仅监听本地 `127.0.0.1:11080`（SOCKS5）、`127.0.0.1:11081`（HTTP）与 `127.0.0.1:11082/proxy.pac` |
 
 ## 命令参考
 
 | 命令 | 说明 |
 | --- | --- |
-| `shtech-connect [start] [--proxy auto\|global\|off] [--foreground] [--debug] [--no-pause] [--no-update-check] [--state-dir DIR]` | 前台鉴权后转入后台无窗常驻（`--foreground` 保持前台输出） |
-| `shtech-connect status [--json] [--state-dir DIR]` | 实测 HTTP/SOCKS5 隧道，显示进程、节点、虚拟 IP、代理与 Clash 状态 |
-| `shtech-connect stop [--state-dir DIR]` | 通过本机令牌鉴权的控制接口优雅停止并还原系统代理 |
-| `shtech-connect doctor [--state-dir DIR]` | 逐项检查状态目录、凭据、网关、DNS、CAS 登录页、Clash 规则与隧道 |
+| `shtech-connect [start] [--proxy auto\|pac\|global\|off] [--foreground] [--debug] [--no-pause] [--no-update-check] [--state-dir DIR]` | 前台鉴权后转入后台无窗常驻（`auto` 默认 PAC 分流，`global` 为可选全局模式） |
+| `shtech-connect status [--json] [--state-dir DIR]` | 实测 HTTP/SOCKS5 隧道，显示进程、节点、虚拟 IP、代理/PAC 与 Clash 状态 |
+| `shtech-connect stop [--state-dir DIR]` | 通过本机令牌鉴权的控制接口优雅停止并还原系统代理/PAC |
+| `shtech-connect doctor [--state-dir DIR]` | 逐项检查状态目录、凭据、网关、DNS、CAS 登录页、Clash 规则、系统代理/PAC 与隧道 |
+| `shtech-connect pac [--print] [--output FILE] [--json] [--state-dir DIR]` | 查看智能分流 PAC 规则汇总（过滤泛顶级域后的域名与 CIDR），或打印/导出 `proxy.pac` |
 | `shtech-connect logs [--level warn] [--component node] [--since 1h] [--tail 50] [--json] [--path]` | 过滤查询 `events.jsonl`，或仅输出日志文件路径 |
 | `shtech-connect login [--state-dir DIR]` | 将学号与密码加密保存至系统凭据库 |
 | `shtech-connect logout [--state-dir DIR]` | 删除已保存的系统凭据 |
 | `shtech-connect trust status\|bind\|unbind [--state-dir DIR]` | 查看授信设备状态，或绑定/解绑当前设备（减少后续重登时的短信验证） |
-| `shtech-connect autostart on\|off\|status [--proxy auto\|global\|off]` | 管理当前用户登录自启（macOS LaunchAgent / Windows `HKCU\...\Run`） |
+| `shtech-connect autostart on\|off\|status [--proxy auto\|pac\|global\|off]` | 管理当前用户登录自启（macOS LaunchAgent / Windows `HKCU\...\Run`） |
 | `shtech-connect clash status\|snippet\|apply [--os darwin\|windows\|linux] [--dry-run]` | 检查、生成或安全更新 Clash Verge Rev 的 `Script.js` |
-| `shtech-connect export-clash-rules [--output FILE] [--state-dir DIR]` | 将缓存的服务端域名清单导出为 Clash `rule-provider` YAML |
+| `shtech-connect export-clash-rules [--include-academic] [--output FILE] [--state-dir DIR]` | 将服务端具体域名清单（自动过滤泛顶级域；可选附带内置科研期刊）导出为 Clash `rule-provider` YAML |
 | `shtech-connect update [--check] [--yes]` | 从 GitHub Releases 检查更新、校验 `SHA256SUMS.txt` 并原子替换当前可执行文件 |
 | `shtech-connect version` | 显示版本号、提交哈希与构建时间 |
 | `shtech-connect help` | 显示帮助信息 |
@@ -218,7 +226,7 @@ shtech-connect clash snippet --os windows
 | macOS | `~/Library/Application Support/shtech-connect/` |
 | Linux | `$XDG_STATE_HOME/shtech-connect/`（默认 `~/.local/state/shtech-connect/`） |
 
-目录内主要文件：`events.jsonl`（结构化日志）、`config.json`（可选覆盖配置）、`client-data.json`（会话缓存，`0600`）、`runtime.json`（运行态与随机控制令牌，`0600`）、`prev-proxy.json`（系统代理备份）、`domains.json`（服务端域名缓存）。
+目录内主要文件：`events.jsonl`（结构化日志）、`config.json`（可选覆盖配置）、`client-data.json`（会话缓存，`0600`）、`runtime.json`（运行态与随机控制令牌，`0600`）、`prev-proxy.json`（系统代理/PAC 备份）、`domains.json`（服务端域名缓存）、`ip-resources.json`（过滤后的 IPv4 CIDR 缓存）。
 
 **环境变量**
 
@@ -235,6 +243,7 @@ shtech-connect clash snippet --os windows
 {
   "socks_bind": "127.0.0.1:11080",
   "http_bind": "127.0.0.1:11081",
+  "pac_bind": "127.0.0.1:11082",
   "secondary_dns": "223.5.5.5",
   "gateway_fallback_ip": "59.78.171.240",
   "probe_target": "10.19.29.162:22",
@@ -243,6 +252,9 @@ shtech-connect clash snippet --os windows
   "watch_max_fails": 2,
   "relogin_cooldown_sec": 300,
   "proxy_mode": "auto",
+  "custom_proxy_domains": [],
+  "custom_direct_domains": [],
+  "disable_builtin_academic_domains": false,
   "auto_trust": true,
   "check_updates": true,
   "debug": false

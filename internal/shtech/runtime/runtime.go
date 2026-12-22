@@ -29,6 +29,7 @@ type Info struct {
 	ProxyMode   config.ProxyMode                `json:"proxy_mode"`
 	HTTPBind    string                          `json:"http_bind"`
 	SocksBind   string                          `json:"socks_bind"`
+	PACURL      string                          `json:"pac_url,omitempty"`
 	GatewayDNS  string                          `json:"gateway_dns"`
 	VirtualIP   string                          `json:"virtual_ip,omitempty"`
 	LastError   string                          `json:"last_error,omitempty"`

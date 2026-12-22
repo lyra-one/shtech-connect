@@ -31,6 +31,7 @@ type winSnapshot struct {
 	ProxyEnable   rawRegEntry `json:"proxy_enable"`
 	ProxyServer   rawRegEntry `json:"proxy_server"`
 	ProxyOverride rawRegEntry `json:"proxy_override"`
+	AutoConfigURL rawRegEntry `json:"auto_config_url"`
 }
 
 func notifyWinINet() {
@@ -54,6 +55,9 @@ func readSnapshot() (winSnapshot, error) {
 	if v, t, err := k.GetStringValue("ProxyOverride"); err == nil {
 		snap.ProxyOverride = rawRegEntry{Present: true, Type: t, Str: v}
 	}
+	if v, t, err := k.GetStringValue("AutoConfigURL"); err == nil {
+		snap.AutoConfigURL = rawRegEntry{Present: true, Type: t, Str: v}
+	}
 	return snap, nil
 }
 
@@ -76,9 +80,10 @@ func currentOS() (State, error) {
 		return State{}, err
 	}
 	return State{
-		Enabled:  snap.ProxyEnable.Present && snap.ProxyEnable.DWord == 1,
-		Server:   snap.ProxyServer.Str,
-		Override: snap.ProxyOverride.Str,
+		Enabled:       snap.ProxyEnable.Present && snap.ProxyEnable.DWord == 1,
+		Server:        snap.ProxyServer.Str,
+		Override:      snap.ProxyOverride.Str,
+		AutoConfigURL: snap.AutoConfigURL.Str,
 	}, nil
 }
 
@@ -88,9 +93,10 @@ func applyOS(prevFile, httpBind, bypass string) (bool, State, error) {
 		return false, State{}, err
 	}
 	prev := State{
-		Enabled:  snap.ProxyEnable.Present && snap.ProxyEnable.DWord == 1,
-		Server:   snap.ProxyServer.Str,
-		Override: snap.ProxyOverride.Str,
+		Enabled:       snap.ProxyEnable.Present && snap.ProxyEnable.DWord == 1,
+		Server:        snap.ProxyServer.Str,
+		Override:      snap.ProxyOverride.Str,
+		AutoConfigURL: snap.AutoConfigURL.Str,
 	}
 	if _, err := os.Stat(prevFile); os.IsNotExist(err) {
 		raw, _ := json.Marshal(snap)
@@ -98,7 +104,7 @@ func applyOS(prevFile, httpBind, bypass string) (bool, State, error) {
 			return false, prev, err
 		}
 	}
-	if prev.Enabled && prev.Server == httpBind && prev.Override == bypass {
+	if prev.Enabled && prev.Server == httpBind && prev.Override == bypass && prev.AutoConfigURL == "" {
 		return false, prev, nil
 	}
 	k, err := registry.OpenKey(registry.CURRENT_USER, inetSettingsPath, registry.SET_VALUE)
@@ -113,6 +119,44 @@ func applyOS(prevFile, httpBind, bypass string) (bool, State, error) {
 		return false, prev, err
 	}
 	if err := k.SetStringValue("ProxyOverride", bypass); err != nil {
+		return false, prev, err
+	}
+	if err := k.DeleteValue("AutoConfigURL"); err != nil && err != registry.ErrNotExist {
+		return false, prev, err
+	}
+	notifyWinINet()
+	return true, prev, nil
+}
+
+func applyPACOS(prevFile, pacURL string) (bool, State, error) {
+	snap, err := readSnapshot()
+	if err != nil {
+		return false, State{}, err
+	}
+	prev := State{
+		Enabled:       snap.ProxyEnable.Present && snap.ProxyEnable.DWord == 1,
+		Server:        snap.ProxyServer.Str,
+		Override:      snap.ProxyOverride.Str,
+		AutoConfigURL: snap.AutoConfigURL.Str,
+	}
+	if _, err := os.Stat(prevFile); os.IsNotExist(err) {
+		raw, _ := json.Marshal(snap)
+		if err := config.WriteFileAtomic(prevFile, raw, 0o600); err != nil {
+			return false, prev, err
+		}
+	}
+	if !prev.Enabled && prev.AutoConfigURL == pacURL {
+		return false, prev, nil
+	}
+	k, err := registry.OpenKey(registry.CURRENT_USER, inetSettingsPath, registry.SET_VALUE)
+	if err != nil {
+		return false, prev, err
+	}
+	defer k.Close()
+	if err := k.SetDWordValue("ProxyEnable", 0); err != nil {
+		return false, prev, err
+	}
+	if err := k.SetStringValue("AutoConfigURL", pacURL); err != nil {
 		return false, prev, err
 	}
 	notifyWinINet()
@@ -146,17 +190,22 @@ func restoreOS(prevFile string) (bool, error) {
 	if err := writeEntry(k, "ProxyOverride", snap.ProxyOverride); err != nil {
 		return false, err
 	}
+	if err := writeEntry(k, "AutoConfigURL", snap.AutoConfigURL); err != nil {
+		return false, err
+	}
 	notifyWinINet()
 	_ = os.Remove(prevFile)
 	return true, nil
 }
 
-func disableIfMatchesOS(httpBind string) (bool, error) {
+func disableTargetIfMatchesOS(httpBind, pacURL string) (bool, error) {
 	snap, err := readSnapshot()
 	if err != nil {
 		return false, err
 	}
-	if !snap.ProxyEnable.Present || snap.ProxyEnable.DWord != 1 || snap.ProxyServer.Str != httpBind {
+	matchGlobal := httpBind != "" && snap.ProxyEnable.Present && snap.ProxyEnable.DWord == 1 && snap.ProxyServer.Str == httpBind
+	matchPAC := pacURL != "" && snap.AutoConfigURL.Present && snap.AutoConfigURL.Str == pacURL
+	if !matchGlobal && !matchPAC {
 		return false, nil
 	}
 	k, err := registry.OpenKey(registry.CURRENT_USER, inetSettingsPath, registry.SET_VALUE)
@@ -164,11 +213,18 @@ func disableIfMatchesOS(httpBind string) (bool, error) {
 		return false, err
 	}
 	defer k.Close()
-	if err := k.SetDWordValue("ProxyEnable", 0); err != nil {
-		return false, err
+	if matchGlobal {
+		if err := k.SetDWordValue("ProxyEnable", 0); err != nil {
+			return false, err
+		}
+		if err := k.DeleteValue("ProxyServer"); err != nil && err != registry.ErrNotExist {
+			return false, err
+		}
 	}
-	if err := k.DeleteValue("ProxyServer"); err != nil && err != registry.ErrNotExist {
-		return false, err
+	if matchPAC {
+		if err := k.DeleteValue("AutoConfigURL"); err != nil && err != registry.ErrNotExist {
+			return false, err
+		}
 	}
 	notifyWinINet()
 	return true, nil

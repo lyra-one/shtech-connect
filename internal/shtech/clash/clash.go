@@ -228,7 +228,7 @@ func ExportRuleProvider(domains []string) string {
 	uniq := make(map[string]struct{}, len(domains))
 	for _, d := range domains {
 		d = strings.ToLower(strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(d, "*."), ".")))
-		if d == "" || d == "ids.shanghaitech.edu.cn" || d == "vpn.shanghaitech.edu.cn" {
+		if d == "" || !strings.Contains(d, ".") || d == "ids.shanghaitech.edu.cn" || d == "vpn.shanghaitech.edu.cn" {
 			continue
 		}
 		uniq[d] = struct{}{}

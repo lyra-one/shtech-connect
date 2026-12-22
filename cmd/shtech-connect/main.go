@@ -28,6 +28,7 @@ import (
 	"github.com/mythologyli/zju-connect/internal/shtech/dnsfallback"
 	"github.com/mythologyli/zju-connect/internal/shtech/engine"
 	"github.com/mythologyli/zju-connect/internal/shtech/obs"
+	"github.com/mythologyli/zju-connect/internal/shtech/pac"
 	"github.com/mythologyli/zju-connect/internal/shtech/probe"
 	"github.com/mythologyli/zju-connect/internal/shtech/proxyguard"
 	"github.com/mythologyli/zju-connect/internal/shtech/runtime"
@@ -160,6 +161,8 @@ func runWithLogPath(args []string) (int, string) {
 		return cmdClash(args), ""
 	case "export-clash-rules":
 		return cmdExportClashRules(args), ""
+	case "pac":
+		return cmdPAC(args), ""
 	case "update":
 		return cmdUpdate(args), ""
 	case "proxy-guard":
@@ -194,17 +197,18 @@ func printUsage() {
 
 	fmt.Println(th.Key("命令参考："))
 	cmds := [][2]string{
-		{"[start] [--proxy auto|global|off] [--foreground] [--debug] [--no-pause] [--no-update-check] [--state-dir DIR]", "前台鉴权后转入后台无窗常驻（--foreground 保持前台运行）"},
+		{"[start] [--proxy auto|pac|global|off] [--foreground] [--debug] [--no-pause] [--no-update-check] [--state-dir DIR]", "前台鉴权后后台常驻（auto 默认使用 PAC 分流，global 才启用全局代理）"},
 		{"status [--json] [--state-dir DIR]", "实测 HTTP/SOCKS5 隧道，查看进程、节点、虚拟 IP 与 Clash 状态"},
-		{"stop [--state-dir DIR]", "优雅停止后台实例，并自动恢复先前的系统代理设置"},
+		{"stop [--state-dir DIR]", "优雅停止后台实例，并自动恢复先前的系统代理或 PAC 设置"},
 		{"doctor [--state-dir DIR]", "一键体检网关、DNS、CAS 登录页、Clash 规则、凭据与日志"},
+		{"pac [--print] [--output FILE] [--json] [--state-dir DIR]", "查看分流 PAC 规则汇总（校园网 IP、上科大与科研期刊域名），或导出 proxy.pac"},
 		{"logs [--level warn] [--component node] [--since 1h] [--tail 50] [--json] [--path]", "查询结构化日志（events.jsonl），或仅打印日志文件路径"},
 		{"login [--state-dir DIR]", "加密保存上科大学号与密码至系统凭据库"},
 		{"logout [--state-dir DIR]", "清除系统凭据库中保存的账号密码"},
 		{"trust status|bind|unbind [--state-dir DIR]", "查看授信设备状态，或绑定/解绑当前设备（减少短信验证）"},
-		{"autostart on|off|status [--proxy auto|global|off]", "管理开机登录自启（免管理员权限）"},
+		{"autostart on|off|status [--proxy auto|pac|global|off]", "管理开机登录自启（免管理员权限）"},
 		{"clash status|snippet|apply [--os darwin|windows|linux] [--dry-run]", "检测 Clash 规则、输出或安全写入 Script.js"},
-		{"export-clash-rules [--output FILE] [--state-dir DIR]", "导出服务端域名清单为 Clash rule-provider YAML"},
+		{"export-clash-rules [--include-academic] [--output FILE] [--state-dir DIR]", "导出服务端域名清单（可选附带内置科研期刊）为 Clash rule-provider YAML"},
 		{"update [--check] [--yes]", "从 GitHub Releases 检查并下载校验 SHA256 后自动更新"},
 		{"version", "显示版本与构建信息"},
 		{"help", "显示本帮助信息"},
@@ -221,7 +225,7 @@ func cmdStart(args []string) int {
 
 func cmdStartWithLogPath(args []string) (int, string) {
 	fs := flag.NewFlagSet("start", flag.ContinueOnError)
-	proxyFlag := fs.String("proxy", "", "系统代理策略：auto / global / off")
+	proxyFlag := fs.String("proxy", "", "系统代理策略：auto（默认 PAC 分流）/ pac / global（全局）/ off")
 	foreground := fs.Bool("foreground", false, "在前台持续运行（默认鉴权后转入后台无窗常驻）")
 	daemonChild := fs.Bool("daemon-child", false, "内部参数：作为脱离控制台的后台守护进程运行")
 	debugFlag := fs.Bool("debug", false, "启用调试日志")
@@ -285,7 +289,7 @@ func cmdStartWithLogPath(args []string) (int, string) {
 	if *daemonChild {
 		installConsoleCloseHandler(func() {
 			stop()
-			_, _ = proxyguard.RestoreIfOrphaned(cfg.PrevProxyFile(), cfg.HTTPBind, 0, sysproxy.Current, sysproxy.Restore, sysproxy.DisableIfMatches)
+			_, _ = proxyguard.RestoreTargetIfOrphaned(cfg.PrevProxyFile(), cfg.HTTPBind, "http://"+cfg.PACBind+"/proxy.pac", 0, sysproxy.Current, sysproxy.Restore, sysproxy.DisableTargetIfMatches)
 		})
 		eng := engine.New(cfg, logger, version)
 		if err := eng.Run(ctx); err != nil {
@@ -490,6 +494,11 @@ func cmdStartWithLogPath(args []string) (int, string) {
 		fmt.Println(th.Rule())
 		fmt.Printf("%s %s\n", th.LevelTag("OK"), th.OK(fmt.Sprintf("已转入后台无窗常驻运行（PID=%d，状态=%s）", readyInfo.PID, readyInfo.State)))
 		fmt.Printf("  本地代理：%s | %s（策略：%s）\n", th.URL("http://"+readyInfo.HTTPBind), th.URL("socks5://"+readyInfo.SocksBind), th.Bold(string(readyInfo.ProxyMode)))
+		if readyInfo.PACURL != "" && (readyInfo.ProxyMode == config.ProxyModeAuto || readyInfo.ProxyMode == config.ProxyModePAC) {
+			fmt.Printf("  智能分流：%s%s\n", th.URL(readyInfo.PACURL), th.Dim("（仅校园网 IP、上科大域名与科研期刊走代理，其余 DIRECT）"))
+		} else if readyInfo.ProxyMode == config.ProxyModeGlobal {
+			fmt.Printf("  代理模式：%s\n", th.Warn("已显式启用全局系统 HTTP 代理"))
+		}
 		if readyInfo.VirtualIP != "" {
 			fmt.Printf("  虚拟 IP ：%s\n", th.Info(readyInfo.VirtualIP))
 		}
@@ -516,7 +525,7 @@ func cmdStartWithLogPath(args []string) (int, string) {
 	// Explicit --foreground mode runs in the current console.
 	installConsoleCloseHandler(func() {
 		stop()
-		_, _ = proxyguard.RestoreIfOrphaned(cfg.PrevProxyFile(), cfg.HTTPBind, 0, sysproxy.Current, sysproxy.Restore, sysproxy.DisableIfMatches)
+		_, _ = proxyguard.RestoreTargetIfOrphaned(cfg.PrevProxyFile(), cfg.HTTPBind, "http://"+cfg.PACBind+"/proxy.pac", 0, sysproxy.Current, sysproxy.Restore, sysproxy.DisableTargetIfMatches)
 	})
 	runErr := eng.Run(ctx)
 	exitCode := 0
@@ -631,7 +640,14 @@ func cmdStatus(args []string) int {
 	if sp.Enabled {
 		proxyEnabled = "是"
 	}
-	fmt.Printf("系统代理      ：已启用=%s 地址=%s\n", th.Bold(proxyEnabled), th.URL(fmt.Sprintf("%q", sp.Server)))
+	if sp.AutoConfigURL != "" && !sp.Enabled {
+		fmt.Printf("系统代理      ：%s PAC=%s\n", th.OK("智能分流"), th.URL(sp.AutoConfigURL))
+	} else {
+		fmt.Printf("系统代理      ：全局启用=%s 地址=%s\n", th.Bold(proxyEnabled), th.URL(fmt.Sprintf("%q", sp.Server)))
+		if liveInfo != nil && liveInfo.PACURL != "" {
+			fmt.Printf("  PAC 地址    ：%s\n", th.URL(liveInfo.PACURL))
+		}
+	}
 	clashLine := cs.Summary
 	if cs.Running && (!cs.HasProcessDir || !cs.HasAuthCIDR || !cs.HasVPNRule || !cs.HasIDSRule) {
 		clashLine = th.Warn(cs.Summary)
@@ -655,26 +671,31 @@ func cmdStop(args []string) int {
 		fmt.Fprintf(os.Stderr, "[ERR] 读取配置失败：%v\n", err)
 		return 1
 	}
+	defaultPACURL := "http://" + cfg.PACBind + "/proxy.pac"
 	info, err := runtime.ReadInfo(cfg.RuntimeFile())
 	if err != nil {
-		action, rerr := proxyguard.RestoreIfOrphaned(cfg.PrevProxyFile(), cfg.HTTPBind, 0, sysproxy.Current, sysproxy.Restore, sysproxy.DisableIfMatches)
+		action, rerr := proxyguard.RestoreTargetIfOrphaned(cfg.PrevProxyFile(), cfg.HTTPBind, defaultPACURL, 0, sysproxy.Current, sysproxy.Restore, sysproxy.DisableTargetIfMatches)
 		if action == "restored_from_backup" {
 			fmt.Println("已恢复先前的系统代理设置。")
 		} else if action == "disabled_stuck_proxy" {
-			fmt.Printf("已清除残留的系统代理设置（%s），网页访问已恢复。\n", cfg.HTTPBind)
+			fmt.Printf("已清除残留的系统代理/PAC 设置（%s），网页访问已恢复。\n", cfg.HTTPBind)
 		} else if rerr != nil {
 			fmt.Fprintf(os.Stderr, "[WARN] 清理残留系统代理失败：%v\n", rerr)
 		}
 		fmt.Println("未发现正在运行的 shtech-connect 实例。")
 		return 0
 	}
+	pacTarget := info.PACURL
+	if pacTarget == "" {
+		pacTarget = defaultPACURL
+	}
 	if err := runtime.RequestShutdown(info); err != nil {
 		fmt.Fprintf(os.Stderr, "[WARN] 停止请求失败（%v），可能残留过期的 runtime.json\n", err)
-		action, rerr := proxyguard.RestoreIfOrphaned(cfg.PrevProxyFile(), cfg.HTTPBind, 0, sysproxy.Current, sysproxy.Restore, sysproxy.DisableIfMatches)
+		action, rerr := proxyguard.RestoreTargetIfOrphaned(cfg.PrevProxyFile(), cfg.HTTPBind, pacTarget, 0, sysproxy.Current, sysproxy.Restore, sysproxy.DisableTargetIfMatches)
 		if action == "restored_from_backup" {
 			fmt.Println("已恢复先前的系统代理设置。")
 		} else if action == "disabled_stuck_proxy" {
-			fmt.Printf("已清除残留的系统代理设置（%s），网页访问已恢复。\n", cfg.HTTPBind)
+			fmt.Printf("已清除残留的系统代理/PAC 设置（%s），网页访问已恢复。\n", cfg.HTTPBind)
 		} else if rerr != nil {
 			fmt.Fprintf(os.Stderr, "[WARN] 清理残留系统代理失败：%v\n", rerr)
 		}
@@ -752,11 +773,14 @@ func cmdDoctor(args []string) int {
 		if sp.Enabled {
 			enabled = "是"
 		}
+		defaultPACURL := "http://" + cfg.PACBind + "/proxy.pac"
 		_, rtErr := runtime.ReadInfo(cfg.RuntimeFile())
-		if sp.Enabled && sp.Server == cfg.HTTPBind && rtErr != nil {
-			report("FAIL", "系统代理", fmt.Sprintf("检测到残留系统代理 %s 但无运行实例（修复：运行 %s stop 立即恢复网络）", sp.Server, cli))
+		if rtErr != nil && ((sp.Enabled && sp.Server == cfg.HTTPBind) || sp.AutoConfigURL == defaultPACURL) {
+			report("FAIL", "系统代理", fmt.Sprintf("检测到残留系统代理/PAC（server=%q pac=%q）但无运行实例（修复：运行 %s stop 立即恢复网络）", sp.Server, sp.AutoConfigURL, cli))
+		} else if sp.AutoConfigURL != "" && !sp.Enabled {
+			report("PASS", "系统代理", fmt.Sprintf("智能分流 PAC=%s", sp.AutoConfigURL))
 		} else {
-			report("PASS", "系统代理", fmt.Sprintf("已启用=%s 地址=%q", enabled, sp.Server))
+			report("PASS", "系统代理", fmt.Sprintf("全局启用=%s 地址=%q", enabled, sp.Server))
 		}
 	}
 	res := probe.ProbeBoth(cfg.HTTPBind, cfg.SocksBind, cfg.ProbeTarget, 4*time.Second)
@@ -996,12 +1020,12 @@ func cmdTrust(args []string) int {
 
 func cmdAutostart(args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "用法：shtech-connect autostart on|off|status [--proxy auto|global|off]")
+		fmt.Fprintln(os.Stderr, "用法：shtech-connect autostart on|off|status [--proxy auto|pac|global|off]")
 		return 2
 	}
 	action := args[0]
 	fs := flag.NewFlagSet("autostart", flag.ContinueOnError)
-	proxyFlag := fs.String("proxy", "auto", "开机自启的代理策略：auto / global / off")
+	proxyFlag := fs.String("proxy", "auto", "开机自启的代理策略：auto（默认 PAC）/ pac / global / off")
 	if err := fs.Parse(args[1:]); err != nil {
 		return 2
 	}
@@ -1164,6 +1188,7 @@ func cmdClash(args []string) int {
 func cmdExportClashRules(args []string) int {
 	fs := flag.NewFlagSet("export-clash-rules", flag.ContinueOnError)
 	output := fs.String("output", "", "输出 YAML 文件路径（省略则打印到标准输出）")
+	includeAcademic := fs.Bool("include-academic", false, "同时包含内置科研期刊与学术数据库域名")
 	stateDir := fs.String("state-dir", "", "覆盖状态目录路径")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -1174,14 +1199,21 @@ func cmdExportClashRules(args []string) int {
 		return 1
 	}
 	raw, err := os.ReadFile(engine.DomainsCacheFile(cfg.StateDir))
-	if err != nil {
+	if err != nil && !*includeAcademic {
 		fmt.Fprintf(os.Stderr, "[ERR] 尚无缓存的域名列表（%s）；请先启动一次 shtech-connect。\n", engine.DomainsCacheFile(cfg.StateDir))
 		return 1
 	}
 	var domains []string
-	if err := json.Unmarshal(raw, &domains); err != nil {
-		fmt.Fprintf(os.Stderr, "[ERR] 解析域名缓存失败：%v\n", err)
-		return 1
+	if err == nil {
+		if err := json.Unmarshal(raw, &domains); err != nil {
+			fmt.Fprintf(os.Stderr, "[ERR] 解析域名缓存失败：%v\n", err)
+			return 1
+		}
+	}
+	if *includeAcademic {
+		domains = append(domains, pac.DefaultCampusDomains...)
+		domains = append(domains, pac.DefaultAcademicDomains...)
+		domains = append(domains, cfg.CustomProxyDomains...)
 	}
 	yamlOut := clash.ExportRuleProvider(domains)
 	if *output == "" {
@@ -1192,7 +1224,84 @@ func cmdExportClashRules(args []string) int {
 		fmt.Fprintf(os.Stderr, "[ERR] 写入 %s 失败：%v\n", *output, err)
 		return 1
 	}
-	fmt.Printf("已导出 %d 条域名至 %s\n", len(domains), *output)
+	fmt.Printf("已导出域名规则至 %s\n", *output)
+	return 0
+}
+
+func cmdPAC(args []string) int {
+	fs := flag.NewFlagSet("pac", flag.ContinueOnError)
+	printScript := fs.Bool("print", false, "打印完整的 proxy.pac 脚本内容")
+	output := fs.String("output", "", "将 proxy.pac 写入指定文件")
+	asJSON := fs.Bool("json", false, "以 JSON 输出分流规则明细")
+	stateDir := fs.String("state-dir", "", "覆盖状态目录路径")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	cfg, err := config.Load(*stateDir)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[ERR] 读取配置失败：%v\n", err)
+		return 1
+	}
+
+	var rs pac.RuleSet
+	pacURL := "http://" + cfg.PACBind + "/proxy.pac"
+	live := false
+	if info, rErr := runtime.ReadInfo(cfg.RuntimeFile()); rErr == nil && info.PACURL != "" {
+		if resp, hErr := (&http.Client{Timeout: 2 * time.Second}).Get(strings.TrimSuffix(info.PACURL, "/proxy.pac") + "/pac/rules.json"); hErr == nil {
+			defer resp.Body.Close()
+			if resp.StatusCode == http.StatusOK && json.NewDecoder(resp.Body).Decode(&rs) == nil {
+				pacURL = info.PACURL
+				live = true
+			}
+		}
+	}
+	if !live {
+		rs = pac.BuildRuleSet(pac.RuleOptions{
+			ProxyAddr:                     cfg.HTTPBind,
+			ServerDomains:                 engine.LoadCachedStrings(engine.DomainsCacheFile(cfg.StateDir)),
+			ServerCIDRs:                   engine.LoadCachedStrings(cfg.IPResourcesCacheFile()),
+			CustomProxyDomains:            cfg.CustomProxyDomains,
+			CustomDirectDomains:           cfg.CustomDirectDomains,
+			DisableBuiltinAcademicDomains: cfg.DisableBuiltinAcademicDomains,
+			BlockedGatewayIPs:             []string{cfg.GatewayFallbackIP},
+		})
+	}
+
+	if *output != "" {
+		if err := os.WriteFile(*output, []byte(pac.RenderPAC(rs)), 0o644); err != nil {
+			fmt.Fprintf(os.Stderr, "[ERR] 写入 %s 失败：%v\n", *output, err)
+			return 1
+		}
+		fmt.Printf("已导出 proxy.pac 至 %s\n", *output)
+		return 0
+	}
+	if *printScript {
+		fmt.Print(pac.RenderPAC(rs))
+		return 0
+	}
+	if *asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(rs)
+		return 0
+	}
+
+	th := ui.Stdout()
+	fmt.Print(th.Banner(version, "智能分流 PAC 规则汇总"))
+	source := "离线预览（基于本地缓存与内置规则）"
+	if live {
+		source = "运行中实时规则"
+	}
+	fmt.Printf("规则来源      ：%s\n", th.Bold(source))
+	fmt.Printf("PAC 地址      ：%s\n", th.URL(pacURL))
+	fmt.Printf("命中代理目标  ：%s（未命中全部 DIRECT，无 DNS 阻塞）\n", th.URL("PROXY "+rs.ProxyAddr+"; DIRECT"))
+	fmt.Printf("域名规则      ：%s 条（校园=%d 服务端具体=%d 已过滤泛顶级域=%d 科研期刊=%d 自定义=%d）\n",
+		th.Accent(fmt.Sprint(rs.Stats.TotalDomains)),
+		rs.Stats.CampusDomains, rs.Stats.ServerDomains, rs.Stats.FilteredTLDs,
+		rs.Stats.AcademicDomains, rs.Stats.CustomDomains)
+	fmt.Printf("直连例外域名  ：%s 条（%s）\n", th.Bold(fmt.Sprint(rs.Stats.DirectDomains)), strings.Join(rs.DirectDomains, ", "))
+	fmt.Printf("校园/资源网段 ：%s 条 CIDR（已排除网关回环 IP %d 个）\n", th.Accent(fmt.Sprint(rs.Stats.ProxyCIDRs)), rs.Stats.DirectIPs)
+	fmt.Printf("自定义提示    ：可在 %s 中配置 custom_proxy_domains / custom_direct_domains / disable_builtin_academic_domains\n", th.Path(cfg.ConfigFile()))
 	return 0
 }
 
@@ -1276,19 +1385,20 @@ func cmdProxyGuard(args []string) int {
 	fs := flag.NewFlagSet("proxy-guard", flag.ContinueOnError)
 	parentPID := fs.Int("parent-pid", 0, "parent daemon PID")
 	httpBind := fs.String("http-bind", "", "proxy host:port managed by parent")
+	pacURL := fs.String("pac-url", "", "PAC AutoConfigURL managed by parent")
 	prevProxy := fs.String("prev-proxy", "", "path to prev-proxy.json backup")
 	logPath := fs.String("log", "", "path to events.jsonl")
-	if err := fs.Parse(args); err != nil || *parentPID <= 0 || *httpBind == "" {
+	if err := fs.Parse(args); err != nil || *parentPID <= 0 || (*httpBind == "" && *pacURL == "") {
 		return 2
 	}
 	_ = proxyguard.WaitForParentExit(*parentPID)
-	action, err := proxyguard.RestoreIfOrphaned(*prevProxy, *httpBind, 150*time.Millisecond, sysproxy.Current, sysproxy.Restore, sysproxy.DisableIfMatches)
+	action, err := proxyguard.RestoreTargetIfOrphaned(*prevProxy, *httpBind, *pacURL, 150*time.Millisecond, sysproxy.Current, sysproxy.Restore, sysproxy.DisableTargetIfMatches)
 	if *logPath != "" && (action != "noop" || err != nil) {
 		if logger, lErr := obs.New(*logPath, nil, false); lErr == nil {
 			if err != nil {
 				logger.Error("proxy", "proxy_guard_failed", fmt.Sprintf("orphan proxy cleanup failed (action=%s parent=%d err=%v)", action, *parentPID, err))
 			} else {
-				logger.Warn("proxy", "proxy_guard_restored", fmt.Sprintf("parent %d exited with proxy stuck on %s; watchdog cleaned up (action=%s)", *parentPID, *httpBind, action))
+				logger.Warn("proxy", "proxy_guard_restored", fmt.Sprintf("parent %d exited with proxy/PAC stuck (http=%s pac=%s); watchdog cleaned up (action=%s)", *parentPID, *httpBind, *pacURL, action))
 			}
 			_ = logger.Close()
 		}

@@ -9,6 +9,8 @@ func TestExportRuleProviderDedupsAndSkipsLoginHosts(t *testing.T) {
 	out := ExportRuleProvider([]string{
 		"nature.com",
 		"*.NATURE.com",
+		".com",
+		".org",
 		"ids.shanghaitech.edu.cn",
 		"vpn.shanghaitech.edu.cn",
 		"cnki.net",

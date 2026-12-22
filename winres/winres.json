@@ -9,7 +9,7 @@
       "0409": {
         "identity": {
           "name": "shtech-connect",
-          "version": "0.1.14.0"
+          "version": "0.1.15.0"
         },
         "description": "ShanghaiTech aTrust VPN CLI Client",
         "minimum-os": "win10",
@@ -22,29 +22,29 @@
     "#1": {
       "0000": {
         "fixed": {
-          "file_version": "0.1.14.0",
-          "product_version": "0.1.14.0"
+          "file_version": "0.1.15.0",
+          "product_version": "0.1.15.0"
         },
         "info": {
           "0409": {
             "CompanyName": "shtech-connect (AGPL-3.0)",
             "FileDescription": "ShanghaiTech aTrust VPN CLI Client",
-            "FileVersion": "0.1.14.0",
+            "FileVersion": "0.1.15.0",
             "InternalName": "shtech-connect",
             "LegalCopyright": "AGPL-3.0; based on Mythologyli/zju-connect v1.3.1",
             "OriginalFilename": "shtech-connect.exe",
             "ProductName": "shtech-connect",
-            "ProductVersion": "0.1.14"
+            "ProductVersion": "0.1.15"
           },
           "0804": {
             "CompanyName": "shtech-connect (AGPL-3.0)",
             "FileDescription": "上海科技大学 aTrust VPN 命令行客户端",
-            "FileVersion": "0.1.14.0",
+            "FileVersion": "0.1.15.0",
             "InternalName": "shtech-connect",
             "LegalCopyright": "AGPL-3.0；基于 Mythologyli/zju-connect v1.3.1",
             "OriginalFilename": "shtech-connect.exe",
             "ProductName": "shtech-connect",
-            "ProductVersion": "0.1.14"
+            "ProductVersion": "0.1.15"
           }
         }
       }

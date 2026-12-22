@@ -76,3 +76,37 @@ func TestRestoreIfOrphanedNoopWhenExternalProxyOwnsSystem(t *testing.T) {
 		t.Fatal("stale prev-proxy.json should be cleaned up when external proxy owns system")
 	}
 }
+
+func TestRestoreTargetIfOrphanedHandlesPACAndPreservesExternalPAC(t *testing.T) {
+	const pacURL = "http://127.0.0.1:11082/proxy.pac"
+	disabled := false
+	action, err := RestoreTargetIfOrphaned(
+		filepath.Join(t.TempDir(), "missing.json"), "127.0.0.1:11081", pacURL, 0,
+		func() (sysproxy.State, error) { return sysproxy.State{AutoConfigURL: pacURL}, nil },
+		func(string) (bool, error) { return false, nil },
+		func(h, p string) (bool, error) {
+			if p != pacURL {
+				t.Fatalf("expected pacURL=%q, got %q", pacURL, p)
+			}
+			disabled = true
+			return true, nil
+		},
+	)
+	if err != nil || action != "disabled_stuck_proxy" || !disabled {
+		t.Fatalf("stuck PAC cleanup: action=%q err=%v disabled=%v", action, err, disabled)
+	}
+
+	// External PAC must never be cleared.
+	disabled = false
+	action, err = RestoreTargetIfOrphaned(
+		filepath.Join(t.TempDir(), "missing.json"), "127.0.0.1:11081", pacURL, 0,
+		func() (sysproxy.State, error) {
+			return sysproxy.State{AutoConfigURL: "http://127.0.0.1:9999/other.pac"}, nil
+		},
+		func(string) (bool, error) { return false, nil },
+		func(h, p string) (bool, error) { disabled = true; return true, nil },
+	)
+	if err != nil || action != "noop" || disabled {
+		t.Fatalf("external PAC must stay untouched: action=%q err=%v disabled=%v", action, err, disabled)
+	}
+}

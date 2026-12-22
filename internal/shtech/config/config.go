@@ -15,6 +15,7 @@ const (
 	DefaultLoginDomain      = "Shanghaitech.edu.cn"
 	DefaultSocksBind        = "127.0.0.1:11080"
 	DefaultHTTPBind         = "127.0.0.1:11081"
+	DefaultPACBind          = "127.0.0.1:11082"
 	DefaultSecondaryDNS     = "223.5.5.5"
 	DefaultGatewayFallback  = "59.78.171.240"
 	DefaultProbeTarget      = "10.19.29.162:22"
@@ -31,6 +32,7 @@ type ProxyMode string
 
 const (
 	ProxyModeAuto   ProxyMode = "auto"
+	ProxyModePAC    ProxyMode = "pac"
 	ProxyModeGlobal ProxyMode = "global"
 	ProxyModeOff    ProxyMode = "off"
 )
@@ -39,35 +41,41 @@ func ParseProxyMode(raw string) (ProxyMode, error) {
 	switch ProxyMode(raw) {
 	case "", ProxyModeAuto:
 		return ProxyModeAuto, nil
+	case ProxyModePAC:
+		return ProxyModePAC, nil
 	case ProxyModeGlobal:
 		return ProxyModeGlobal, nil
 	case ProxyModeOff:
 		return ProxyModeOff, nil
 	default:
-		return "", fmt.Errorf("invalid proxy mode %q (want auto, global, or off)", raw)
+		return "", fmt.Errorf("invalid proxy mode %q (want auto, pac, global, or off)", raw)
 	}
 }
 
 type Config struct {
-	ServerAddress      string    `json:"server_address"`
-	ServerPort         int       `json:"server_port"`
-	AuthType           string    `json:"auth_type"`
-	LoginDomain        string    `json:"login_domain"`
-	SocksBind          string    `json:"socks_bind"`
-	HTTPBind           string    `json:"http_bind"`
-	SecondaryDNS       string    `json:"secondary_dns"`
-	GatewayFallbackIP  string    `json:"gateway_fallback_ip"`
-	ProbeTarget        string    `json:"probe_target"`
-	NodeRefreshSeconds int       `json:"node_refresh_seconds"`
-	DNSTTL             uint64    `json:"dns_ttl"`
-	WatchIntervalSec   int       `json:"watch_interval_sec"`
-	WatchMaxFails      int       `json:"watch_max_fails"`
-	ReloginCooldownSec int       `json:"relogin_cooldown_sec"`
-	ProxyMode          ProxyMode `json:"proxy_mode"`
-	AutoTrust          bool      `json:"auto_trust"`
-	CheckUpdates       bool      `json:"check_updates"`
-	Debug              bool      `json:"debug"`
-	StateDir           string    `json:"-"`
+	ServerAddress                 string    `json:"server_address"`
+	ServerPort                    int       `json:"server_port"`
+	AuthType                      string    `json:"auth_type"`
+	LoginDomain                   string    `json:"login_domain"`
+	SocksBind                     string    `json:"socks_bind"`
+	HTTPBind                      string    `json:"http_bind"`
+	PACBind                       string    `json:"pac_bind"`
+	SecondaryDNS                  string    `json:"secondary_dns"`
+	GatewayFallbackIP             string    `json:"gateway_fallback_ip"`
+	ProbeTarget                   string    `json:"probe_target"`
+	NodeRefreshSeconds            int       `json:"node_refresh_seconds"`
+	DNSTTL                        uint64    `json:"dns_ttl"`
+	WatchIntervalSec              int       `json:"watch_interval_sec"`
+	WatchMaxFails                 int       `json:"watch_max_fails"`
+	ReloginCooldownSec            int       `json:"relogin_cooldown_sec"`
+	ProxyMode                     ProxyMode `json:"proxy_mode"`
+	CustomProxyDomains            []string  `json:"custom_proxy_domains,omitempty"`
+	CustomDirectDomains           []string  `json:"custom_direct_domains,omitempty"`
+	DisableBuiltinAcademicDomains bool      `json:"disable_builtin_academic_domains,omitempty"`
+	AutoTrust                     bool      `json:"auto_trust"`
+	CheckUpdates                  bool      `json:"check_updates"`
+	Debug                         bool      `json:"debug"`
+	StateDir                      string    `json:"-"`
 }
 
 func Default() Config {
@@ -78,6 +86,7 @@ func Default() Config {
 		LoginDomain:        DefaultLoginDomain,
 		SocksBind:          DefaultSocksBind,
 		HTTPBind:           DefaultHTTPBind,
+		PACBind:            DefaultPACBind,
 		SecondaryDNS:       DefaultSecondaryDNS,
 		GatewayFallbackIP:  DefaultGatewayFallback,
 		ProbeTarget:        DefaultProbeTarget,
@@ -122,7 +131,8 @@ func (c Config) ClientDataFile() string { return filepath.Join(c.StateDir, "clie
 func (c Config) LockFile() string       { return filepath.Join(c.StateDir, "shtech-connect.lock") }
 func (c Config) EventsLogFile() string  { return filepath.Join(c.StateDir, "events.jsonl") }
 func (c Config) RuntimeFile() string    { return filepath.Join(c.StateDir, "runtime.json") }
-func (c Config) PrevProxyFile() string  { return filepath.Join(c.StateDir, "prev-proxy.json") }
+func (c Config) PrevProxyFile() string        { return filepath.Join(c.StateDir, "prev-proxy.json") }
+func (c Config) IPResourcesCacheFile() string { return filepath.Join(c.StateDir, "ip-resources.json") }
 
 func Load(stateDir string) (Config, error) {
 	cfg := Default()
@@ -150,6 +160,9 @@ func Load(stateDir string) (Config, error) {
 	}
 	if _, err := ParseProxyMode(string(cfg.ProxyMode)); err != nil {
 		return cfg, err
+	}
+	if cfg.PACBind == "" {
+		cfg.PACBind = DefaultPACBind
 	}
 	if cfg.SecondaryDNS == "" {
 		cfg.SecondaryDNS = DefaultSecondaryDNS

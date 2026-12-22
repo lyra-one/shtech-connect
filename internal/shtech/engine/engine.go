@@ -17,6 +17,7 @@ import (
 	"golang.org/x/term"
 
 	atrustclient "github.com/mythologyli/zju-connect/client/atrust"
+	"github.com/mythologyli/zju-connect/client"
 	"github.com/mythologyli/zju-connect/client/atrust/auth"
 	"github.com/mythologyli/zju-connect/dial"
 	"github.com/mythologyli/zju-connect/internal/hook_func"
@@ -34,6 +35,7 @@ import (
 	"github.com/mythologyli/zju-connect/internal/shtech/dnsfallback"
 	"github.com/mythologyli/zju-connect/internal/shtech/lock"
 	"github.com/mythologyli/zju-connect/internal/shtech/obs"
+	"github.com/mythologyli/zju-connect/internal/shtech/pac"
 	"github.com/mythologyli/zju-connect/internal/shtech/probe"
 	"github.com/mythologyli/zju-connect/internal/shtech/proxyguard"
 	"github.com/mythologyli/zju-connect/internal/shtech/runtime"
@@ -55,29 +57,37 @@ const (
 )
 
 type proxyOps struct {
-	inspect    func(exeName string) clash.Status
-	current    func() (sysproxy.State, error)
-	apply      func(prevFile, httpBind, bypass string) (bool, sysproxy.State, error)
-	restore    func(prevFile string) (bool, error)
-	disable    func(httpBind string) (bool, error)
-	spawnGuard func(exePath string, cfg config.Config) (int, error)
+	inspect       func(exeName string) clash.Status
+	current       func() (sysproxy.State, error)
+	apply         func(prevFile, httpBind, bypass string) (bool, sysproxy.State, error)
+	applyPAC      func(prevFile, pacURL string) (bool, sysproxy.State, error)
+	restore       func(prevFile string) (bool, error)
+	disable       func(httpBind string) (bool, error)
+	disableTarget func(httpBind, pacURL string) (bool, error)
+	spawnGuard    func(exePath string, cfg config.Config, pacURL string) (int, error)
 }
 
 func defaultProxyOps() proxyOps {
 	return proxyOps{
-		inspect: clash.Inspect,
-		current: sysproxy.Current,
-		apply:   sysproxy.Apply,
-		restore: sysproxy.Restore,
-		disable: sysproxy.DisableIfMatches,
-		spawnGuard: func(exePath string, cfg config.Config) (int, error) {
-			return daemon.SpawnDetached(exePath, []string{
+		inspect:       clash.Inspect,
+		current:       sysproxy.Current,
+		apply:         sysproxy.Apply,
+		applyPAC:      sysproxy.ApplyPAC,
+		restore:       sysproxy.Restore,
+		disable:       sysproxy.DisableIfMatches,
+		disableTarget: sysproxy.DisableTargetIfMatches,
+		spawnGuard: func(exePath string, cfg config.Config, pacURL string) (int, error) {
+			args := []string{
 				"proxy-guard",
 				"--parent-pid", fmt.Sprint(os.Getpid()),
 				"--http-bind", cfg.HTTPBind,
 				"--prev-proxy", cfg.PrevProxyFile(),
 				"--log", cfg.EventsLogFile(),
-			}, []string{"SHTECH_NO_PAUSE=1"})
+			}
+			if pacURL != "" {
+				args = append(args, "--pac-url", pacURL)
+			}
+			return daemon.SpawnDetached(exePath, args, []string{"SHTECH_NO_PAUSE=1"})
 		},
 	}
 }
@@ -93,6 +103,8 @@ type Engine struct {
 	state         State
 	startedAt     time.Time
 	gatewayDNS    string
+	pacServer     *pac.Server
+	pacURL        string
 	virtualIP     string
 	lastError     string
 	lastErrorAt   time.Time
@@ -101,6 +113,7 @@ type Engine struct {
 	activeClient  *atrustclient.Client
 	clashStatus   clash.Status
 	proxyManaged  bool
+	managedKind   string
 	proxyYielded  bool
 	guardSpawned  bool
 	lastReloginAt time.Time
@@ -164,6 +177,7 @@ func (e *Engine) snapshot(ctrl *runtime.Server) runtime.Info {
 		ProxyMode:   e.cfg.ProxyMode,
 		HTTPBind:    e.cfg.HTTPBind,
 		SocksBind:   e.cfg.SocksBind,
+		PACURL:      e.pacURL,
 		GatewayDNS:  e.gatewayDNS,
 		VirtualIP:   e.virtualIP,
 		LastError:   e.lastError,
@@ -201,6 +215,50 @@ func saveDomainsCache(stateDir string, domains []string) error {
 	return config.WriteFileAtomic(DomainsCacheFile(stateDir), raw, 0o600)
 }
 
+func saveIPResourcesCache(path string, cidrs []string) error {
+	raw, err := json.MarshalIndent(cidrs, "", "  ")
+	if err != nil {
+		return err
+	}
+	return config.WriteFileAtomic(path, raw, 0o600)
+}
+
+// LoadCachedStrings reads a JSON string slice cache file, returning nil on miss or error.
+func LoadCachedStrings(path string) []string {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	var out []string
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil
+	}
+	return out
+}
+
+func (e *Engine) buildPACRuleSet(serverDomains []string, ipResources []client.IPResource, serverCIDRs []string, gatewayAddrs []string) pac.RuleSet {
+	blocked := append([]string{e.cfg.GatewayFallbackIP}, gatewayAddrs...)
+	return pac.BuildRuleSet(pac.RuleOptions{
+		ProxyAddr:                     e.cfg.HTTPBind,
+		ServerDomains:                 serverDomains,
+		IPResources:                   ipResources,
+		ServerCIDRs:                   serverCIDRs,
+		CustomProxyDomains:            e.cfg.CustomProxyDomains,
+		CustomDirectDomains:           e.cfg.CustomDirectDomains,
+		DisableBuiltinAcademicDomains: e.cfg.DisableBuiltinAcademicDomains,
+		BlockedGatewayIPs:             blocked,
+	})
+}
+
+func (e *Engine) activePACURL() string {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if e.pacURL != "" {
+		return e.pacURL
+	}
+	return "http://" + e.cfg.PACBind + "/proxy.pac"
+}
+
 func (e *Engine) getProxyOps() proxyOps {
 	if e.proxy.inspect == nil {
 		return defaultProxyOps()
@@ -208,15 +266,21 @@ func (e *Engine) getProxyOps() proxyOps {
 	return e.proxy
 }
 
-func (e *Engine) ownedProxyStillActive(ops proxyOps) (bool, sysproxy.State, error) {
+func (e *Engine) ownedProxyStillActive(ops proxyOps, pacURL string) (bool, sysproxy.State, error) {
 	cur, err := ops.current()
 	if err != nil {
 		return true, sysproxy.State{}, err
 	}
+	e.mu.RLock()
+	kind := e.managedKind
+	e.mu.RUnlock()
+	if kind == "pac" {
+		return !cur.Enabled && pacURL != "" && cur.AutoConfigURL == pacURL, cur, nil
+	}
 	return cur.Enabled && cur.Server == e.cfg.HTTPBind, cur, nil
 }
 
-func (e *Engine) ensureProxyGuard(ops proxyOps, traceID string) {
+func (e *Engine) ensureProxyGuard(ops proxyOps, pacURL, traceID string) {
 	if ops.spawnGuard == nil || e.exePath == "" {
 		return
 	}
@@ -228,7 +292,7 @@ func (e *Engine) ensureProxyGuard(ops proxyOps, traceID string) {
 	e.guardSpawned = true
 	e.mu.Unlock()
 
-	pid, err := ops.spawnGuard(e.exePath, e.cfg)
+	pid, err := ops.spawnGuard(e.exePath, e.cfg, pacURL)
 	if err != nil {
 		e.mu.Lock()
 		e.guardSpawned = false
@@ -241,9 +305,36 @@ func (e *Engine) ensureProxyGuard(ops proxyOps, traceID string) {
 		slog.String("trace_id", traceID))
 }
 
+func (e *Engine) applyPACMode(ops proxyOps, pacURL, traceID, logEvent string) {
+	if ops.applyPAC == nil {
+		e.logger.Error("proxy", "pac_apply_unavailable", "PAC proxy applier is not configured", slog.String("trace_id", traceID))
+		return
+	}
+	changed, prev, err := ops.applyPAC(e.cfg.PrevProxyFile(), pacURL)
+	if err != nil {
+		e.logger.Error("proxy", "apply_pac_failed", "failed to apply system PAC proxy",
+			slog.String("trace_id", traceID), slog.String("err", err.Error()))
+		return
+	}
+	if changed || (!prev.Enabled && prev.AutoConfigURL == pacURL) {
+		e.mu.Lock()
+		e.proxyManaged = true
+		e.managedKind = "pac"
+		e.proxyYielded = false
+		e.mu.Unlock()
+		e.ensureProxyGuard(ops, pacURL, traceID)
+	}
+	if changed {
+		e.logger.Info("proxy", logEvent,
+			fmt.Sprintf("system PAC proxy set to %s (prev enabled=%v server=%q auto_config=%q)", pacURL, prev.Enabled, prev.Server, prev.AutoConfigURL),
+			slog.String("trace_id", traceID))
+	}
+}
+
 func (e *Engine) applyProxyPolicy(traceID string) {
 	ops := e.getProxyOps()
 	cs := ops.inspect(filepath.Base(e.exePath))
+	pacURL := e.activePACURL()
 	e.mu.Lock()
 	e.clashStatus = cs
 	e.mu.Unlock()
@@ -251,6 +342,30 @@ func (e *Engine) applyProxyPolicy(traceID string) {
 	switch e.cfg.ProxyMode {
 	case config.ProxyModeOff:
 		return
+	case config.ProxyModePAC:
+		e.mu.RLock()
+		managed := e.proxyManaged
+		yielded := e.proxyYielded
+		e.mu.RUnlock()
+		if yielded {
+			return
+		}
+		if managed {
+			stillOwned, cur, err := e.ownedProxyStillActive(ops, pacURL)
+			if err == nil && !stillOwned {
+				_ = os.Remove(e.cfg.PrevProxyFile())
+				e.mu.Lock()
+				e.proxyManaged = false
+				e.managedKind = ""
+				e.proxyYielded = true
+				e.mu.Unlock()
+				e.logger.Warn("proxy", "proxy_yielded_external",
+					fmt.Sprintf("system proxy was modified externally (enabled=%v server=%q auto_config=%q); yielding to avoid fighting", cur.Enabled, cur.Server, cur.AutoConfigURL),
+					slog.String("trace_id", traceID))
+				return
+			}
+		}
+		e.applyPACMode(ops, pacURL, traceID, "apply_pac")
 	case config.ProxyModeGlobal:
 		changed, prev, err := ops.apply(e.cfg.PrevProxyFile(), e.cfg.HTTPBind, config.DefaultProxyBypassWin)
 		if err != nil {
@@ -261,9 +376,10 @@ func (e *Engine) applyProxyPolicy(traceID string) {
 		if changed || (prev.Enabled && prev.Server == e.cfg.HTTPBind) {
 			e.mu.Lock()
 			e.proxyManaged = true
+			e.managedKind = "global"
 			e.proxyYielded = false
 			e.mu.Unlock()
-			e.ensureProxyGuard(ops, traceID)
+			e.ensureProxyGuard(ops, "", traceID)
 		}
 		if changed {
 			e.logger.Info("proxy", "apply_global", fmt.Sprintf("system HTTP proxy set to %s (prev enabled=%v server=%q)", e.cfg.HTTPBind, prev.Enabled, prev.Server),
@@ -275,19 +391,21 @@ func (e *Engine) applyProxyPolicy(traceID string) {
 			managed := e.proxyManaged
 			e.mu.RUnlock()
 			if managed {
-				stillOwned, cur, err := e.ownedProxyStillActive(ops)
+				stillOwned, cur, err := e.ownedProxyStillActive(ops, pacURL)
 				if err == nil && !stillOwned {
 					_ = os.Remove(e.cfg.PrevProxyFile())
 					e.mu.Lock()
 					e.proxyManaged = false
+					e.managedKind = ""
 					e.proxyYielded = true
 					e.mu.Unlock()
 					e.logger.Warn("proxy", "yield_external_for_clash",
-						fmt.Sprintf("system proxy changed externally to enabled=%v server=%q; skipping restore", cur.Enabled, cur.Server),
+						fmt.Sprintf("system proxy changed externally to enabled=%v server=%q auto_config=%q; skipping restore", cur.Enabled, cur.Server, cur.AutoConfigURL),
 						slog.String("trace_id", traceID))
 				} else if restored, rErr := ops.restore(e.cfg.PrevProxyFile()); rErr == nil && restored {
 					e.mu.Lock()
 					e.proxyManaged = false
+					e.managedKind = ""
 					e.mu.Unlock()
 					e.logger.Info("proxy", "restore_for_clash", "Clash detected; restored system proxy", slog.String("trace_id", traceID))
 				}
@@ -308,49 +426,39 @@ func (e *Engine) applyProxyPolicy(traceID string) {
 			return
 		}
 		if managed {
-			stillOwned, cur, err := e.ownedProxyStillActive(ops)
+			stillOwned, cur, err := e.ownedProxyStillActive(ops, pacURL)
 			if err == nil && !stillOwned {
 				_ = os.Remove(e.cfg.PrevProxyFile())
 				e.mu.Lock()
 				e.proxyManaged = false
+				e.managedKind = ""
 				e.proxyYielded = true
 				e.mu.Unlock()
 				e.logger.Warn("proxy", "proxy_yielded_external",
-					fmt.Sprintf("system proxy was modified externally (enabled=%v server=%q); yielding to avoid fighting", cur.Enabled, cur.Server),
+					fmt.Sprintf("system proxy was modified externally (enabled=%v server=%q auto_config=%q); yielding to avoid fighting", cur.Enabled, cur.Server, cur.AutoConfigURL),
 					slog.String("trace_id", traceID))
 				return
 			}
 		}
-		changed, prev, err := ops.apply(e.cfg.PrevProxyFile(), e.cfg.HTTPBind, config.DefaultProxyBypassWin)
-		if err != nil {
-			e.logger.Error("proxy", "apply_failed", "failed to auto-enable system proxy",
-				slog.String("trace_id", traceID), slog.String("err", err.Error()))
-			return
-		}
-		// Adopt proxy ownership even when changed==false because a prior crashed
-		// run may have already left the system proxy pointing at our httpBind.
-		if changed || (prev.Enabled && prev.Server == e.cfg.HTTPBind) {
-			e.mu.Lock()
-			e.proxyManaged = true
-			e.mu.Unlock()
-			e.ensureProxyGuard(ops, traceID)
-		}
-		if changed {
-			e.logger.Info("proxy", "apply_auto", fmt.Sprintf("no Clash running; system HTTP proxy set to %s (prev enabled=%v server=%q)", e.cfg.HTTPBind, prev.Enabled, prev.Server),
-				slog.String("trace_id", traceID))
-		}
+		// Default auto mode enables split-tunnel PAC instead of global HTTP proxy.
+		e.applyPACMode(ops, pacURL, traceID, "apply_auto_pac")
 	}
 }
 
 func (e *Engine) restoreProxyIfManaged(traceID string) {
 	ops := e.getProxyOps()
-	disableFn := ops.disable
-	if disableFn == nil {
-		disableFn = sysproxy.DisableIfMatches
+	disableTarget := ops.disableTarget
+	if disableTarget == nil {
+		if ops.disable != nil {
+			disableTarget = func(h, _ string) (bool, error) { return ops.disable(h) }
+		} else {
+			disableTarget = sysproxy.DisableTargetIfMatches
+		}
 	}
-	action, err := proxyguard.RestoreIfOrphaned(e.cfg.PrevProxyFile(), e.cfg.HTTPBind, 0, ops.current, ops.restore, disableFn)
+	action, err := proxyguard.RestoreTargetIfOrphaned(e.cfg.PrevProxyFile(), e.cfg.HTTPBind, e.activePACURL(), 0, ops.current, ops.restore, disableTarget)
 	e.mu.Lock()
 	e.proxyManaged = false
+	e.managedKind = ""
 	e.mu.Unlock()
 	if err != nil {
 		e.logger.Error("proxy", "restore_failed", fmt.Sprintf("proxy cleanup action=%s", action),
@@ -554,8 +662,9 @@ func (e *Engine) startSession(ctx context.Context, traceID string, dnsAddr strin
 	domainResources, _ := vpnClient.DomainResources()
 	dnsResource, _ := vpnClient.DNSResource()
 
+	var domains []string
 	if len(domainResources) > 0 {
-		domains := make([]string, 0, len(domainResources))
+		domains = make([]string, 0, len(domainResources))
 		for d := range domainResources {
 			domains = append(domains, d)
 		}
@@ -566,6 +675,28 @@ func (e *Engine) startSession(ctx context.Context, traceID string, dnsAddr strin
 			e.logger.Info("clash", "domains_cached", fmt.Sprintf("cached %d domain resources from server list (ip_resources=%d; note: many journals may match IP ranges)", len(domains), len(ipResources)),
 				slog.String("trace_id", traceID))
 		}
+	}
+
+	gatewayAddrs := vpnClient.GatewayAddrs()
+	rs := e.buildPACRuleSet(domains, ipResources, nil, gatewayAddrs)
+	cidrs := make([]string, 0, len(rs.ProxyCIDRs))
+	for _, c := range rs.ProxyCIDRs {
+		cidrs = append(cidrs, c.Prefix)
+	}
+	if err := saveIPResourcesCache(e.cfg.IPResourcesCacheFile(), cidrs); err != nil {
+		e.logger.Warn("proxy", "ip_cache_failed", "failed to cache IP resources for PAC preview",
+			slog.String("trace_id", traceID), slog.String("err", err.Error()))
+	}
+	e.mu.RLock()
+	pacSrv := e.pacServer
+	e.mu.RUnlock()
+	if pacSrv != nil {
+		pacSrv.Update(rs)
+		e.logger.Info("proxy", "pac_rules_updated",
+			fmt.Sprintf("PAC rules refreshed (url=%s domains=%d [campus=%d server=%d filtered_tlds=%d academic=%d custom=%d] cidrs=%d direct_ips=%d)",
+				pacSrv.URL(), rs.Stats.TotalDomains, rs.Stats.CampusDomains, rs.Stats.ServerDomains,
+				rs.Stats.FilteredTLDs, rs.Stats.AcademicDomains, rs.Stats.CustomDomains, rs.Stats.ProxyCIDRs, rs.Stats.DirectIPs),
+			slog.String("trace_id", traceID))
 	}
 
 	vpnStack, err := tcptunnel.NewStack(vpnClient)
@@ -601,7 +732,6 @@ func (e *Engine) startSession(ctx context.Context, traceID string, dnsAddr strin
 	go vpnStack.Run()
 
 	vpnDialer := dial.NewDialer(vpnStack, vpnResolver, ipResources, false, "")
-	gatewayAddrs := vpnClient.GatewayAddrs()
 	vpnDialer.SetBlockedAddrs(gatewayAddrs)
 	if len(gatewayAddrs) > 0 {
 		e.logger.Info("engine", "loopback_guard_enabled",
@@ -762,6 +892,26 @@ func (e *Engine) Run(ctx context.Context) error {
 	}
 	defer ctrl.Close()
 	defer func() { _ = os.Remove(e.cfg.RuntimeFile()) }()
+
+	initialRS := e.buildPACRuleSet(LoadCachedStrings(DomainsCacheFile(e.cfg.StateDir)), nil, LoadCachedStrings(e.cfg.IPResourcesCacheFile()), nil)
+	pacSrv, pacErr := pac.StartServer(e.cfg.PACBind, initialRS)
+	if pacErr != nil {
+		e.logger.Warn("proxy", "pac_server_failed", "failed to start local PAC server; split-tunnel PAC mode unavailable",
+			slog.String("trace_id", traceID), slog.String("err", pacErr.Error()))
+	} else {
+		defer pacSrv.Close()
+		e.mu.Lock()
+		e.pacServer = pacSrv
+		e.pacURL = pacSrv.URL()
+		e.mu.Unlock()
+		if pacSrv.FellBack() {
+			e.logger.Warn("proxy", "pac_port_fallback", fmt.Sprintf("pac_bind %s was busy; serving PAC on %s instead", e.cfg.PACBind, pacSrv.URL()),
+				slog.String("trace_id", traceID))
+		} else {
+			e.logger.Info("proxy", "pac_server_started", fmt.Sprintf("PAC server listening on %s", pacSrv.URL()),
+				slog.String("trace_id", traceID))
+		}
+	}
 
 	persistRuntime := func() {
 		if err := runtime.WriteInfo(e.cfg.RuntimeFile(), e.snapshot(ctrl)); err != nil {
