@@ -27,6 +27,7 @@ import (
 	"github.com/mythologyli/zju-connect/internal/shtech/daemon"
 	"github.com/mythologyli/zju-connect/internal/shtech/dnsfallback"
 	"github.com/mythologyli/zju-connect/internal/shtech/engine"
+	"github.com/mythologyli/zju-connect/internal/shtech/installer"
 	"github.com/mythologyli/zju-connect/internal/shtech/obs"
 	"github.com/mythologyli/zju-connect/internal/shtech/pac"
 	"github.com/mythologyli/zju-connect/internal/shtech/probe"
@@ -163,6 +164,10 @@ func runWithLogPath(args []string) (int, string) {
 		return cmdExportClashRules(args), ""
 	case "pac":
 		return cmdPAC(args), ""
+	case "install":
+		return cmdInstall(args), ""
+	case "uninstall":
+		return cmdUninstall(args), ""
 	case "update":
 		return cmdUpdate(args), ""
 	case "proxy-guard":
@@ -209,6 +214,8 @@ func printUsage() {
 		{"autostart on|off|status [--proxy auto|pac|global|off]", "管理开机登录自启（免管理员权限）"},
 		{"clash status|snippet|apply [--os darwin|windows|linux] [--dry-run]", "检测 Clash 规则、输出或安全写入 Script.js"},
 		{"export-clash-rules [--include-academic] [--output FILE] [--state-dir DIR]", "导出服务端域名清单（可选附带内置科研期刊）为 Clash rule-provider YAML"},
+		{"install", "安装至用户目录（免管理员）并安全加入用户 PATH（Windows 新开 PowerShell 生效）"},
+		{"uninstall", "从用户 PATH 移除并删除已安装的可执行文件"},
 		{"update [--check] [--yes]", "从 GitHub Releases 检查并下载校验 SHA256 后自动更新"},
 		{"version", "显示版本与构建信息"},
 		{"help", "显示本帮助信息"},
@@ -311,6 +318,9 @@ func cmdStartWithLogPath(args []string) (int, string) {
 	} else {
 		fmt.Printf("%s %s（完成后将转入后台无窗常驻；前台模式加 %s）\n",
 			th.Info("[INFO]"), th.Dim("日志文件："+logPath), th.Cmd("--foreground"))
+	}
+	if installedExe := maybePromptInstall(cfg, cli, exePathHint, inPath, *noPause); installedExe != "" {
+		exePathHint = installedExe
 	}
 
 	type updateResult struct {
@@ -427,14 +437,17 @@ func cmdStartWithLogPath(args []string) (int, string) {
 			return 1, logPath
 		}
 
-		// 3. Spawn detached windowless daemon child.
-		exePath, err := os.Executable()
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "%s 获取当前程序路径失败：%v\n", eth.LevelTag("ERR"), err)
-			if !*noPause {
-				waitExitIfStandalone(1, logPath)
+		// 3. Spawn detached windowless daemon child (prefer installed copy if user just installed).
+		exePath := exePathHint
+		if exePath == "" {
+			exePath, err = os.Executable()
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "%s 获取当前程序路径失败：%v\n", eth.LevelTag("ERR"), err)
+				if !*noPause {
+					waitExitIfStandalone(1, logPath)
+				}
+				return 1, logPath
 			}
-			return 1, logPath
 		}
 		childArgs := []string{"start", "--daemon-child", "--proxy", string(cfg.ProxyMode), "--no-pause", "--no-update-check"}
 		if cfg.Debug {
@@ -1302,6 +1315,93 @@ func cmdPAC(args []string) int {
 	fmt.Printf("直连例外域名  ：%s 条（%s）\n", th.Bold(fmt.Sprint(rs.Stats.DirectDomains)), strings.Join(rs.DirectDomains, ", "))
 	fmt.Printf("校园/资源网段 ：%s 条 CIDR（已排除网关回环 IP %d 个）\n", th.Accent(fmt.Sprint(rs.Stats.ProxyCIDRs)), rs.Stats.DirectIPs)
 	fmt.Printf("自定义提示    ：可在 %s 中配置 custom_proxy_domains / custom_direct_domains / disable_builtin_academic_domains\n", th.Path(cfg.ConfigFile()))
+	return 0
+}
+
+func maybePromptInstall(cfg config.Config, cli, exePath string, inPath, noPause bool) string {
+	if noPause || !term.IsTerminal(int(os.Stdin.Fd())) {
+		return ""
+	}
+	if !installer.ShouldOfferPrompt(cfg.StateDir, inPath, exePath) {
+		return ""
+	}
+	installDir, err := installer.DefaultInstallDir()
+	if err != nil {
+		return ""
+	}
+	th := ui.Stdout()
+	eth := ui.Stderr()
+	fmt.Printf("\n%s 检测到 %s 尚未加入 PATH（当前位于 %s）。\n",
+		th.LevelTag("INFO"), th.Bold("shtech-connect"), th.Path(exePath))
+	fmt.Printf("是否安装至 %s 并加入当前用户 PATH？（免管理员，选 N 将不再提示）[y/N]：", th.Path(installDir))
+	ans, rErr := bufio.NewReader(os.Stdin).ReadString('\n')
+	if rErr != nil {
+		return ""
+	}
+	ans = strings.ToLower(strings.TrimSpace(ans))
+	if ans != "y" && ans != "yes" {
+		_ = installer.MarkDeclined(cfg.StateDir)
+		fmt.Println(th.Dim(fmt.Sprintf("已跳过并记住选择；日后如需安装可随时运行 %s install。", cli)))
+		return ""
+	}
+	res, iErr := installer.Install(exePath)
+	if iErr != nil {
+		fmt.Fprintf(os.Stderr, "%s 自动安装失败（不影响本次连接）：%s\n", eth.LevelTag("WARN"), eth.Err(iErr.Error()))
+		return ""
+	}
+	fmt.Printf("%s 已安装至 %s\n", th.LevelTag("OK"), th.Path(res.Executable))
+	if res.Note != "" {
+		fmt.Printf("  %s\n", th.Accent(res.Note))
+	}
+	fmt.Println()
+	return res.Executable
+}
+
+func cmdInstall(args []string) int {
+	fs := flag.NewFlagSet("install", flag.ContinueOnError)
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	th := ui.Stdout()
+	eth := ui.Stderr()
+	exePath, err := os.Executable()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%s 获取当前程序路径失败：%v\n", eth.LevelTag("ERR"), err)
+		return 1
+	}
+	res, err := installer.Install(exePath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%s 安装失败：%s\n", eth.LevelTag("ERR"), eth.Err(err.Error()))
+		return 1
+	}
+	fmt.Print(th.Banner(version, "安装至当前用户目录"))
+	if res.AlreadyInstalled {
+		fmt.Printf("%s 可执行文件已位于：%s\n", th.LevelTag("OK"), th.Path(res.Executable))
+	} else {
+		fmt.Printf("%s 已安装至：%s\n", th.LevelTag("OK"), th.Path(res.Executable))
+	}
+	if res.Note != "" {
+		fmt.Printf("PATH 状态     ：%s\n", th.Accent(res.Note))
+	}
+	return 0
+}
+
+func cmdUninstall(args []string) int {
+	fs := flag.NewFlagSet("uninstall", flag.ContinueOnError)
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	th := ui.Stdout()
+	eth := ui.Stderr()
+	res, err := installer.Uninstall()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%s 卸载失败：%s\n", eth.LevelTag("ERR"), eth.Err(err.Error()))
+		return 1
+	}
+	fmt.Printf("%s 已清理安装文件与用户 PATH（目标：%s）\n", th.LevelTag("OK"), th.Path(res.Executable))
+	if res.Note != "" {
+		fmt.Printf("PATH 状态     ：%s\n", th.Accent(res.Note))
+	}
 	return 0
 }
 

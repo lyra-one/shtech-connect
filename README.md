@@ -81,23 +81,19 @@ shasum -a 256 -c <(grep darwin-arm64 SHA256SUMS.txt)
 
 **Windows（PowerShell）**
 
-便携压缩包不会自动修改系统 `PATH`。推荐解压到固定目录并加入当前用户 `PATH`（免管理员权限，新开 PowerShell 窗口后生效）：
+解压后可直接双击 `shtech-connect.exe` 或运行 `.\shtech-connect.exe`；首次交互启动且未在 `PATH` 中时（自动跳过临时目录、U 盘与网络盘），程序会询问一次是否安装至 `%LOCALAPPDATA%\Programs\shtech-connect` 并加入当前用户 `PATH`（免管理员权限，保留 `REG_EXPAND_SZ` 并广播 `WM_SETTINGCHANGE`；选 `N` 将记住选择不再提示）。也可以随时手动执行一键安装：
 
 ```powershell
-$binDir = "$env:LOCALAPPDATA\Programs\shtech-connect"
-Expand-Archive shtech-connect-windows-amd64.zip -DestinationPath $binDir -Force
+Expand-Archive shtech-connect-windows-amd64.zip -DestinationPath .\shtech-connect
 Get-FileHash shtech-connect-windows-amd64.zip -Algorithm SHA256
-# 与 SHA256SUMS.txt 中对应条目核对无误后，将安装目录加入当前用户 PATH：
-$userPath = [Environment]::GetEnvironmentVariable("Path", "User")
-$parts = @($userPath -split ';' | Where-Object { $_ })
-if (-not ($parts | Where-Object { $_.TrimEnd('\') -ieq $binDir })) {
-    [Environment]::SetEnvironmentVariable("Path", (($parts + $binDir) -join ';'), "User")
-}
-# 重新打开 PowerShell 后可验证：
+# 与 SHA256SUMS.txt 核对无误后，一键安装并加入当前用户 PATH：
+cd .\shtech-connect
+.\shtech-connect.exe install
+# 重新打开 PowerShell 后即可直接运行 shtech-connect：
 Get-Command shtech-connect
 ```
 
-若不想修改 `PATH`，也可以直接进入解压目录，在 PowerShell 中加上 `.\` 前缀运行（PowerShell 出于安全策略不会在当前目录直接查找裸命令名）：
+若不想安装或修改 `PATH`，也可以直接在解压目录内加上 `.\` 前缀临时运行（PowerShell 出于安全策略不会在当前目录直接查找裸命令名）：
 
 ```powershell
 cd .\shtech-connect
@@ -212,6 +208,8 @@ shtech-connect clash snippet --os windows
 | `shtech-connect autostart on\|off\|status [--proxy auto\|pac\|global\|off]` | 管理当前用户登录自启（macOS LaunchAgent / Windows `HKCU\...\Run`） |
 | `shtech-connect clash status\|snippet\|apply [--os darwin\|windows\|linux] [--dry-run]` | 检查、生成或安全更新 Clash Verge Rev 的 `Script.js` |
 | `shtech-connect export-clash-rules [--include-academic] [--output FILE] [--state-dir DIR]` | 将服务端具体域名清单（自动过滤泛顶级域；可选附带内置科研期刊）导出为 Clash `rule-provider` YAML |
+| `shtech-connect install` | 复制自身到用户目录（Windows `%LOCALAPPDATA%\Programs\shtech-connect` / Unix `~/.local/bin`）并安全加入用户 `PATH`（免管理员，新开窗口生效） |
+| `shtech-connect uninstall` | 从用户 `PATH` 移除并删除已安装的可执行文件 |
 | `shtech-connect update [--check] [--yes]` | 从 GitHub Releases 检查更新、校验 `SHA256SUMS.txt` 并原子替换当前可执行文件 |
 | `shtech-connect version` | 显示版本号、提交哈希与构建时间 |
 | `shtech-connect help` | 显示帮助信息 |
@@ -278,7 +276,7 @@ Release 提供的是免安装单文件压缩包，解压后不会自动注册到
 
 1. 确认是否已在 `PATH` 中：`Get-Command shtech-connect` 或 `where.exe shtech-connect`。
 2. **临时运行**：在解压目录内改用 `.\shtech-connect.exe stop`（带上 `.\` 前缀与 `.exe`）。
-3. **永久免前缀**：按上方 [安装 → Windows（PowerShell）](#安装) 步骤将 `shtech-connect.exe` 所在目录加入当前用户 `PATH`，然后**重新打开 PowerShell 窗口**。
+3. **永久免前缀**：运行 `.\shtech-connect.exe install`（或在首次交互启动提示时选 `y`），完成后**重新打开 PowerShell 窗口**。
 
 ## 与上游的差异
 
