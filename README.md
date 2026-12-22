@@ -29,6 +29,27 @@
 
 将上科大默认配置、CAS 无回调交互登录、系统凭据存储、健康探测自愈、系统代理管理与结构化日志集成到单一 `CGO_ENABLED=0` 可执行文件中，无外部脚本或运行时依赖。
 
+## 界面预览
+
+> 以下为 `v0.1.11` 真实终端输出渲染（已脱敏用户路径、进程号与虚拟 IP）。
+
+<p align="center">
+  <img src="assets/demo-start.png" alt="shtech-connect start preview" width="820">
+</p>
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="assets/demo-status.png" alt="shtech-connect status and update check" width="100%">
+      <br><sub><code>status</code> 状态总览与 <code>update --check</code> 更新检查</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="assets/demo-doctor.png" alt="shtech-connect doctor diagnostics" width="100%">
+      <br><sub><code>doctor</code> 一键环境体检</sub>
+    </td>
+  </tr>
+</table>
+
 ## 特性
 
 - **单一可执行文件**：支持 Windows（`amd64` / `arm64`）、macOS（`arm64` / `amd64`）、Linux（`amd64`）。
