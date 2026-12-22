@@ -31,7 +31,7 @@
 
 ## 界面预览
 
-> 以下为 `v0.1.11` 真实终端输出渲染（已脱敏用户路径、进程号与虚拟 IP）。
+> 以下为 `v0.1.11` 真实终端输出渲染。
 
 <p align="center">
   <img src="assets/demo-start.png" alt="shtech-connect start preview" width="820">
