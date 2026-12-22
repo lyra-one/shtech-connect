@@ -29,6 +29,7 @@ import (
 	"github.com/mythologyli/zju-connect/internal/shtech/engine"
 	"github.com/mythologyli/zju-connect/internal/shtech/obs"
 	"github.com/mythologyli/zju-connect/internal/shtech/probe"
+	"github.com/mythologyli/zju-connect/internal/shtech/proxyguard"
 	"github.com/mythologyli/zju-connect/internal/shtech/runtime"
 	"github.com/mythologyli/zju-connect/internal/shtech/sysproxy"
 	"github.com/mythologyli/zju-connect/internal/shtech/ui"
@@ -148,6 +149,8 @@ func runWithLogPath(args []string) (int, string) {
 		return cmdExportClashRules(args), ""
 	case "update":
 		return cmdUpdate(args), ""
+	case "proxy-guard":
+		return cmdProxyGuard(args), ""
 	case "version", "-v", "--version":
 		th := ui.Stdout()
 		fmt.Printf("%s %s %s\n", th.Brand("shtech-connect"), th.Accent(version), th.Dim(fmt.Sprintf("(提交=%s 构建=%s)", commit, buildDate)))
@@ -262,6 +265,10 @@ func cmdStartWithLogPath(args []string) (int, string) {
 	defer stop()
 
 	if *daemonChild {
+		installConsoleCloseHandler(func() {
+			stop()
+			_, _ = proxyguard.RestoreIfOrphaned(cfg.PrevProxyFile(), cfg.HTTPBind, 0, sysproxy.Current, sysproxy.Restore, sysproxy.DisableIfMatches)
+		})
 		eng := engine.New(cfg, logger, version)
 		if err := eng.Run(ctx); err != nil {
 			logger.Error("engine", "daemon_exit_error", obs.Redact(err.Error()))
@@ -475,6 +482,10 @@ func cmdStartWithLogPath(args []string) (int, string) {
 	}
 
 	// Explicit --foreground mode runs in the current console.
+	installConsoleCloseHandler(func() {
+		stop()
+		_, _ = proxyguard.RestoreIfOrphaned(cfg.PrevProxyFile(), cfg.HTTPBind, 0, sysproxy.Current, sysproxy.Restore, sysproxy.DisableIfMatches)
+	})
 	runErr := eng.Run(ctx)
 	exitCode := 0
 	if runErr != nil {
@@ -611,14 +622,27 @@ func cmdStop(args []string) int {
 	}
 	info, err := runtime.ReadInfo(cfg.RuntimeFile())
 	if err != nil {
-		if restored, rerr := sysproxy.Restore(cfg.PrevProxyFile()); rerr == nil && restored {
+		action, rerr := proxyguard.RestoreIfOrphaned(cfg.PrevProxyFile(), cfg.HTTPBind, 0, sysproxy.Current, sysproxy.Restore, sysproxy.DisableIfMatches)
+		if action == "restored_from_backup" {
 			fmt.Println("已恢复先前的系统代理设置。")
+		} else if action == "disabled_stuck_proxy" {
+			fmt.Printf("已清除残留的系统代理设置（%s），网页访问已恢复。\n", cfg.HTTPBind)
+		} else if rerr != nil {
+			fmt.Fprintf(os.Stderr, "[WARN] 清理残留系统代理失败：%v\n", rerr)
 		}
 		fmt.Println("未发现正在运行的 shtech-connect 实例。")
 		return 0
 	}
 	if err := runtime.RequestShutdown(info); err != nil {
 		fmt.Fprintf(os.Stderr, "[WARN] 停止请求失败（%v），可能残留过期的 runtime.json\n", err)
+		action, rerr := proxyguard.RestoreIfOrphaned(cfg.PrevProxyFile(), cfg.HTTPBind, 0, sysproxy.Current, sysproxy.Restore, sysproxy.DisableIfMatches)
+		if action == "restored_from_backup" {
+			fmt.Println("已恢复先前的系统代理设置。")
+		} else if action == "disabled_stuck_proxy" {
+			fmt.Printf("已清除残留的系统代理设置（%s），网页访问已恢复。\n", cfg.HTTPBind)
+		} else if rerr != nil {
+			fmt.Fprintf(os.Stderr, "[WARN] 清理残留系统代理失败：%v\n", rerr)
+		}
 		return 1
 	}
 	fmt.Printf("已向 PID %d 发送优雅停止请求。\n", info.PID)
@@ -692,7 +716,12 @@ func cmdDoctor(args []string) int {
 		if sp.Enabled {
 			enabled = "是"
 		}
-		report("PASS", "系统代理", fmt.Sprintf("已启用=%s 地址=%q", enabled, sp.Server))
+		_, rtErr := runtime.ReadInfo(cfg.RuntimeFile())
+		if sp.Enabled && sp.Server == cfg.HTTPBind && rtErr != nil {
+			report("FAIL", "系统代理", fmt.Sprintf("检测到残留系统代理 %s 但无运行实例（修复：运行 shtech-connect stop 立即恢复网络）", sp.Server))
+		} else {
+			report("PASS", "系统代理", fmt.Sprintf("已启用=%s 地址=%q", enabled, sp.Server))
+		}
 	}
 	res := probe.ProbeBoth(cfg.HTTPBind, cfg.SocksBind, cfg.ProbeTarget, 4*time.Second)
 	if res.OK {
@@ -1198,5 +1227,35 @@ func cmdUpdate(args []string) int {
 	}
 	fmt.Printf("%s 已成功更新至 %s（路径：%s）。\n", th.LevelTag("OK"), th.OK(info.LatestVersion), th.Path(exe))
 	fmt.Printf("下一步：如后台正在运行，请执行 %s 后重新启动以使用新版本。\n", th.Cmd("shtech-connect stop"))
+	return 0
+}
+
+// cmdProxyGuard is an internal detached watchdog process that waits for the
+// parent VPN daemon to exit (including Task Manager kill / SIGKILL / crash)
+// and immediately restores or disables any orphaned system proxy.
+func cmdProxyGuard(args []string) int {
+	fs := flag.NewFlagSet("proxy-guard", flag.ContinueOnError)
+	parentPID := fs.Int("parent-pid", 0, "parent daemon PID")
+	httpBind := fs.String("http-bind", "", "proxy host:port managed by parent")
+	prevProxy := fs.String("prev-proxy", "", "path to prev-proxy.json backup")
+	logPath := fs.String("log", "", "path to events.jsonl")
+	if err := fs.Parse(args); err != nil || *parentPID <= 0 || *httpBind == "" {
+		return 2
+	}
+	_ = proxyguard.WaitForParentExit(*parentPID)
+	action, err := proxyguard.RestoreIfOrphaned(*prevProxy, *httpBind, 150*time.Millisecond, sysproxy.Current, sysproxy.Restore, sysproxy.DisableIfMatches)
+	if *logPath != "" && (action != "noop" || err != nil) {
+		if logger, lErr := obs.New(*logPath, nil, false); lErr == nil {
+			if err != nil {
+				logger.Error("proxy", "proxy_guard_failed", fmt.Sprintf("orphan proxy cleanup failed (action=%s parent=%d err=%v)", action, *parentPID, err))
+			} else {
+				logger.Warn("proxy", "proxy_guard_restored", fmt.Sprintf("parent %d exited with proxy stuck on %s; watchdog cleaned up (action=%s)", *parentPID, *httpBind, action))
+			}
+			_ = logger.Close()
+		}
+	}
+	if err != nil {
+		return 1
+	}
 	return 0
 }

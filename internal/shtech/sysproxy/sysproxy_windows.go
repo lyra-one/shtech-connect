@@ -150,3 +150,26 @@ func restoreOS(prevFile string) (bool, error) {
 	_ = os.Remove(prevFile)
 	return true, nil
 }
+
+func disableIfMatchesOS(httpBind string) (bool, error) {
+	snap, err := readSnapshot()
+	if err != nil {
+		return false, err
+	}
+	if !snap.ProxyEnable.Present || snap.ProxyEnable.DWord != 1 || snap.ProxyServer.Str != httpBind {
+		return false, nil
+	}
+	k, err := registry.OpenKey(registry.CURRENT_USER, inetSettingsPath, registry.SET_VALUE)
+	if err != nil {
+		return false, err
+	}
+	defer k.Close()
+	if err := k.SetDWordValue("ProxyEnable", 0); err != nil {
+		return false, err
+	}
+	if err := k.DeleteValue("ProxyServer"); err != nil && err != registry.ErrNotExist {
+		return false, err
+	}
+	notifyWinINet()
+	return true, nil
+}

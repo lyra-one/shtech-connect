@@ -18,3 +18,10 @@ func Apply(prevFile, httpBind, bypass string) (changed bool, prev State, err err
 func Restore(prevFile string) (restored bool, err error) {
 	return restoreOS(prevFile)
 }
+
+// DisableIfMatches turns off the system HTTP/HTTPS proxy only when it is still
+// pointing at httpBind, ensuring stuck proxies can be cleared even if prev-proxy.json
+// is missing or corrupted after a hard crash.
+func DisableIfMatches(httpBind string) (disabled bool, err error) {
+	return disableIfMatchesOS(httpBind)
+}

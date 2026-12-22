@@ -155,3 +155,60 @@ func TestApplyProxyPolicyLifecycleAndExternalYield(t *testing.T) {
 		t.Fatalf("shutdown must not clobber external proxy, restores=%d proxy=%+v", restoreCalls, curProxy)
 	}
 }
+
+func TestApplyProxyPolicyAdoptsStuckProxyAfterCrashAndSpawnsGuard(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Default()
+	cfg.StateDir = dir
+	cfg.ProxyMode = config.ProxyModeAuto
+	logger, err := obs.New(cfg.EventsLogFile(), nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer logger.Close()
+
+	// Simulate leftover stuck proxy pointing at our HTTPBind from a killed previous run.
+	curProxy := sysproxy.State{Enabled: true, Server: cfg.HTTPBind, Override: config.DefaultProxyBypassWin}
+	_ = config.WriteFileAtomic(cfg.PrevProxyFile(), []byte(`{"enabled":false}`), 0o600)
+	guardCalls := 0
+	restoreCalls := 0
+
+	eng := New(cfg, logger, "test")
+	eng.proxy = proxyOps{
+		inspect: func(string) clash.Status { return clash.Status{Running: false} },
+		current: func() (sysproxy.State, error) { return curProxy, nil },
+		apply: func(prevFile, httpBind, bypass string) (bool, sysproxy.State, error) {
+			// Already set -> apply returns changed=false.
+			return false, curProxy, nil
+		},
+		restore: func(prevFile string) (bool, error) {
+			restoreCalls++
+			_ = os.Remove(prevFile)
+			curProxy = sysproxy.State{Enabled: false}
+			return true, nil
+		},
+		disable: func(httpBind string) (bool, error) {
+			curProxy = sysproxy.State{Enabled: false}
+			return true, nil
+		},
+		spawnGuard: func(string, config.Config) (int, error) {
+			guardCalls++
+			return 4242, nil
+		},
+	}
+
+	eng.applyProxyPolicy("crash-restart-1")
+	eng.applyProxyPolicy("crash-restart-2")
+	if !eng.proxyManaged {
+		t.Fatal("expected engine to adopt ownership of stuck proxy even when apply returned changed=false")
+	}
+	if guardCalls != 1 {
+		t.Fatalf("expected proxy guard spawned once, got %d", guardCalls)
+	}
+
+	// Simulate shutdown cleanup -> must restore cleanly.
+	eng.restoreProxyIfManaged("shutdown")
+	if restoreCalls != 1 || curProxy.Enabled {
+		t.Fatalf("expected proxy restored on shutdown, restores=%d proxy=%+v", restoreCalls, curProxy)
+	}
+}

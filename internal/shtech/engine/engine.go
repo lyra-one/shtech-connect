@@ -30,10 +30,12 @@ import (
 	"github.com/mythologyli/zju-connect/internal/shtech/clash"
 	"github.com/mythologyli/zju-connect/internal/shtech/config"
 	"github.com/mythologyli/zju-connect/internal/shtech/cred"
+	"github.com/mythologyli/zju-connect/internal/shtech/daemon"
 	"github.com/mythologyli/zju-connect/internal/shtech/dnsfallback"
 	"github.com/mythologyli/zju-connect/internal/shtech/lock"
 	"github.com/mythologyli/zju-connect/internal/shtech/obs"
 	"github.com/mythologyli/zju-connect/internal/shtech/probe"
+	"github.com/mythologyli/zju-connect/internal/shtech/proxyguard"
 	"github.com/mythologyli/zju-connect/internal/shtech/runtime"
 	"github.com/mythologyli/zju-connect/internal/shtech/sysproxy"
 	"github.com/mythologyli/zju-connect/internal/shtech/ui"
@@ -53,10 +55,12 @@ const (
 )
 
 type proxyOps struct {
-	inspect func(exeName string) clash.Status
-	current func() (sysproxy.State, error)
-	apply   func(prevFile, httpBind, bypass string) (bool, sysproxy.State, error)
-	restore func(prevFile string) (bool, error)
+	inspect    func(exeName string) clash.Status
+	current    func() (sysproxy.State, error)
+	apply      func(prevFile, httpBind, bypass string) (bool, sysproxy.State, error)
+	restore    func(prevFile string) (bool, error)
+	disable    func(httpBind string) (bool, error)
+	spawnGuard func(exePath string, cfg config.Config) (int, error)
 }
 
 func defaultProxyOps() proxyOps {
@@ -65,6 +69,16 @@ func defaultProxyOps() proxyOps {
 		current: sysproxy.Current,
 		apply:   sysproxy.Apply,
 		restore: sysproxy.Restore,
+		disable: sysproxy.DisableIfMatches,
+		spawnGuard: func(exePath string, cfg config.Config) (int, error) {
+			return daemon.SpawnDetached(exePath, []string{
+				"proxy-guard",
+				"--parent-pid", fmt.Sprint(os.Getpid()),
+				"--http-bind", cfg.HTTPBind,
+				"--prev-proxy", cfg.PrevProxyFile(),
+				"--log", cfg.EventsLogFile(),
+			}, []string{"SHTECH_NO_PAUSE=1"})
+		},
 	}
 }
 
@@ -88,6 +102,7 @@ type Engine struct {
 	clashStatus   clash.Status
 	proxyManaged  bool
 	proxyYielded  bool
+	guardSpawned  bool
 	lastReloginAt time.Time
 }
 
@@ -201,6 +216,31 @@ func (e *Engine) ownedProxyStillActive(ops proxyOps) (bool, sysproxy.State, erro
 	return cur.Enabled && cur.Server == e.cfg.HTTPBind, cur, nil
 }
 
+func (e *Engine) ensureProxyGuard(ops proxyOps, traceID string) {
+	if ops.spawnGuard == nil || e.exePath == "" {
+		return
+	}
+	e.mu.Lock()
+	if e.guardSpawned {
+		e.mu.Unlock()
+		return
+	}
+	e.guardSpawned = true
+	e.mu.Unlock()
+
+	pid, err := ops.spawnGuard(e.exePath, e.cfg)
+	if err != nil {
+		e.mu.Lock()
+		e.guardSpawned = false
+		e.mu.Unlock()
+		e.logger.Warn("proxy", "proxy_guard_spawn_failed", "could not start orphan-proxy watchdog",
+			slog.String("trace_id", traceID), slog.String("err", err.Error()))
+		return
+	}
+	e.logger.Info("proxy", "proxy_guard_started", fmt.Sprintf("orphan-proxy watchdog armed (pid=%d watching=%d)", pid, os.Getpid()),
+		slog.String("trace_id", traceID))
+}
+
 func (e *Engine) applyProxyPolicy(traceID string) {
 	ops := e.getProxyOps()
 	cs := ops.inspect(filepath.Base(e.exePath))
@@ -218,11 +258,14 @@ func (e *Engine) applyProxyPolicy(traceID string) {
 				slog.String("trace_id", traceID), slog.String("err", err.Error()))
 			return
 		}
-		if changed {
+		if changed || (prev.Enabled && prev.Server == e.cfg.HTTPBind) {
 			e.mu.Lock()
 			e.proxyManaged = true
 			e.proxyYielded = false
 			e.mu.Unlock()
+			e.ensureProxyGuard(ops, traceID)
+		}
+		if changed {
 			e.logger.Info("proxy", "apply_global", fmt.Sprintf("system HTTP proxy set to %s (prev enabled=%v server=%q)", e.cfg.HTTPBind, prev.Enabled, prev.Server),
 				slog.String("trace_id", traceID))
 		}
@@ -284,10 +327,15 @@ func (e *Engine) applyProxyPolicy(traceID string) {
 				slog.String("trace_id", traceID), slog.String("err", err.Error()))
 			return
 		}
-		if changed {
+		// Adopt proxy ownership even when changed==false because a prior crashed
+		// run may have already left the system proxy pointing at our httpBind.
+		if changed || (prev.Enabled && prev.Server == e.cfg.HTTPBind) {
 			e.mu.Lock()
 			e.proxyManaged = true
 			e.mu.Unlock()
+			e.ensureProxyGuard(ops, traceID)
+		}
+		if changed {
 			e.logger.Info("proxy", "apply_auto", fmt.Sprintf("no Clash running; system HTTP proxy set to %s (prev enabled=%v server=%q)", e.cfg.HTTPBind, prev.Enabled, prev.Server),
 				slog.String("trace_id", traceID))
 		}
@@ -295,31 +343,22 @@ func (e *Engine) applyProxyPolicy(traceID string) {
 }
 
 func (e *Engine) restoreProxyIfManaged(traceID string) {
-	if _, err := os.Stat(e.cfg.PrevProxyFile()); os.IsNotExist(err) {
-		return
-	}
 	ops := e.getProxyOps()
-	if stillOwned, cur, err := e.ownedProxyStillActive(ops); err == nil && !stillOwned {
-		_ = os.Remove(e.cfg.PrevProxyFile())
-		e.mu.Lock()
-		e.proxyManaged = false
-		e.mu.Unlock()
-		e.logger.Info("proxy", "skip_restore_external",
-			fmt.Sprintf("system proxy is now owned externally (enabled=%v server=%q); skipping restore", cur.Enabled, cur.Server),
-			slog.String("trace_id", traceID))
-		return
+	disableFn := ops.disable
+	if disableFn == nil {
+		disableFn = sysproxy.DisableIfMatches
 	}
-	restored, err := ops.restore(e.cfg.PrevProxyFile())
-	if err != nil {
-		e.logger.Error("proxy", "restore_failed", "failed to restore previous system proxy",
-			slog.String("trace_id", traceID), slog.String("err", err.Error()))
-		return
-	}
+	action, err := proxyguard.RestoreIfOrphaned(e.cfg.PrevProxyFile(), e.cfg.HTTPBind, 0, ops.current, ops.restore, disableFn)
 	e.mu.Lock()
 	e.proxyManaged = false
 	e.mu.Unlock()
-	if restored {
-		e.logger.Info("proxy", "restored", "restored previous system proxy state", slog.String("trace_id", traceID))
+	if err != nil {
+		e.logger.Error("proxy", "restore_failed", fmt.Sprintf("proxy cleanup action=%s", action),
+			slog.String("trace_id", traceID), slog.String("err", err.Error()))
+		return
+	}
+	if action == "restored_from_backup" || action == "disabled_stuck_proxy" {
+		e.logger.Info("proxy", "restored", fmt.Sprintf("proxy cleanup completed (action=%s)", action), slog.String("trace_id", traceID))
 	}
 }
 

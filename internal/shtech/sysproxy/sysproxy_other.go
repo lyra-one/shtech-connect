@@ -15,3 +15,7 @@ func applyOS(_, _, _ string) (bool, State, error) {
 func restoreOS(_ string) (bool, error) {
 	return false, nil
 }
+
+func disableIfMatchesOS(_ string) (bool, error) {
+	return false, nil
+}

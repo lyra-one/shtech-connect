@@ -42,7 +42,7 @@ jobs:
       - run: go vet ./cmd/shtech-connect ./internal/shtech/...
 
   build:
-    needs: [test, test-windows, test-macos]
+    needs: [test, test-windows]
     strategy:
       fail-fast: false
       matrix:

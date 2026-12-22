@@ -132,3 +132,17 @@ func restoreOS(prevFile string) (bool, error) {
 	_ = os.Remove(prevFile)
 	return true, nil
 }
+
+func disableIfMatchesOS(httpBind string) (bool, error) {
+	svc, err := activeService()
+	if err != nil {
+		return false, err
+	}
+	cur := queryService(svc)
+	if !cur.Enabled || cur.Server != httpBind {
+		return false, nil
+	}
+	_ = exec.Command("networksetup", "-setwebproxystate", svc, "off").Run()
+	_ = exec.Command("networksetup", "-setsecurewebproxystate", svc, "off").Run()
+	return true, nil
+}
