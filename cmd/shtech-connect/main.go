@@ -24,6 +24,7 @@ import (
 	"github.com/mythologyli/zju-connect/internal/shtech/clash"
 	"github.com/mythologyli/zju-connect/internal/shtech/config"
 	"github.com/mythologyli/zju-connect/internal/shtech/cred"
+	"github.com/mythologyli/zju-connect/internal/shtech/daemon"
 	"github.com/mythologyli/zju-connect/internal/shtech/dnsfallback"
 	"github.com/mythologyli/zju-connect/internal/shtech/engine"
 	"github.com/mythologyli/zju-connect/internal/shtech/obs"
@@ -166,13 +167,13 @@ func printUsage() {
 	fmt.Print(th.Banner(version, "上海科技大学 aTrust 单文件 CLI（基于 zju-connect v1.3.1）"))
 	fmt.Println(th.Key("首次使用步骤："))
 	fmt.Printf("  %s %s  — 加密保存学号与密码（Windows DPAPI / macOS Keychain）\n", th.Accent("1."), th.Cmd("shtech-connect login"))
-	fmt.Printf("  %s %s  — 启动并按环境自动管理代理（双击 exe 默认执行此命令）\n", th.Accent("2."), th.Cmd("shtech-connect start --proxy auto"))
+	fmt.Printf("  %s %s  — 鉴权后转入后台无窗常驻（加 --foreground 可前台运行）\n", th.Accent("2."), th.Cmd("shtech-connect start --proxy auto"))
 	fmt.Printf("  %s %s  — 查看隧道、节点、代理与 Clash 状态\n", th.Accent("3."), th.Cmd("shtech-connect status"))
 	fmt.Printf("  %s %s  — 优雅停止并自动恢复先前系统代理\n\n", th.Accent("4."), th.Cmd("shtech-connect stop"))
 
 	fmt.Println(th.Key("命令参考："))
 	cmds := [][2]string{
-		{"[start] [--proxy auto|global|off] [--debug] [--no-pause] [--no-update-check] [--state-dir DIR]", "启动 VPN、自愈守护并按策略管理代理"},
+		{"[start] [--proxy auto|global|off] [--foreground] [--debug] [--no-pause] [--no-update-check] [--state-dir DIR]", "前台鉴权后转入后台无窗常驻（--foreground 保持前台运行）"},
 		{"status [--json] [--state-dir DIR]", "实测 HTTP/SOCKS5 隧道，查看进程、节点、虚拟 IP 与 Clash 状态"},
 		{"stop [--state-dir DIR]", "优雅停止后台实例，并自动恢复先前的系统代理设置"},
 		{"doctor [--state-dir DIR]", "一键体检网关、DNS、CAS 登录页、Clash 规则、凭据与日志"},
@@ -200,6 +201,8 @@ func cmdStart(args []string) int {
 func cmdStartWithLogPath(args []string) (int, string) {
 	fs := flag.NewFlagSet("start", flag.ContinueOnError)
 	proxyFlag := fs.String("proxy", "", "系统代理策略：auto / global / off")
+	foreground := fs.Bool("foreground", false, "在前台持续运行（默认鉴权后转入后台无窗常驻）")
+	daemonChild := fs.Bool("daemon-child", false, "内部参数：作为脱离控制台的后台守护进程运行")
 	debugFlag := fs.Bool("debug", false, "启用调试日志")
 	noPause := fs.Bool("no-pause", false, "出错退出时不等待回车（适用于脚本或非交互环境）")
 	noUpdateCheck := fs.Bool("no-update-check", false, "跳过启动时的后台更新检查")
@@ -207,11 +210,17 @@ func cmdStartWithLogPath(args []string) (int, string) {
 	if err := fs.Parse(args); err != nil {
 		return 2, ""
 	}
+	if *daemonChild {
+		*noPause = true
+		*noUpdateCheck = true
+	}
 	cfg, err := config.Load(*stateDir)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "[ERR] 读取配置失败：%v\n", err)
-		if !*noPause {
-			waitExitIfStandalone(1, "")
+		if !*daemonChild {
+			fmt.Fprintf(os.Stderr, "[ERR] 读取配置失败：%v\n", err)
+			if !*noPause {
+				waitExitIfStandalone(1, "")
+			}
 		}
 		return 1, ""
 	}
@@ -219,9 +228,11 @@ func cmdStartWithLogPath(args []string) (int, string) {
 	if *proxyFlag != "" {
 		pm, err := config.ParseProxyMode(*proxyFlag)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "[ERR] 代理模式无效：%v\n", err)
-			if !*noPause {
-				waitExitIfStandalone(2, logPath)
+			if !*daemonChild {
+				fmt.Fprintf(os.Stderr, "[ERR] 代理模式无效：%v\n", err)
+				if !*noPause {
+					waitExitIfStandalone(2, logPath)
+				}
 			}
 			return 2, logPath
 		}
@@ -231,22 +242,43 @@ func cmdStartWithLogPath(args []string) (int, string) {
 		cfg.Debug = true
 	}
 
-	logger, err := obs.New(logPath, os.Stdout, cfg.Debug)
+	var consoleOut *os.File = os.Stdout
+	if *daemonChild {
+		consoleOut = nil
+	}
+	logger, err := obs.New(logPath, consoleOut, cfg.Debug)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "[ERR] 初始化日志失败：%v\n", err)
-		if !*noPause {
-			waitExitIfStandalone(1, logPath)
+		if !*daemonChild {
+			fmt.Fprintf(os.Stderr, "[ERR] 初始化日志失败：%v\n", err)
+			if !*noPause {
+				waitExitIfStandalone(1, logPath)
+			}
 		}
 		return 1, logPath
 	}
 	defer logger.Close()
-	th := ui.Stdout()
-	eth := ui.Stderr()
-	fmt.Print(th.Banner(version, "上海科技大学 aTrust 单文件 CLI"))
-	fmt.Print(th.StartGuide(cfg.HTTPBind, cfg.SocksBind, string(cfg.ProxyMode), logPath))
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	if *daemonChild {
+		eng := engine.New(cfg, logger, version)
+		if err := eng.Run(ctx); err != nil {
+			logger.Error("engine", "daemon_exit_error", obs.Redact(err.Error()))
+			return 1, logPath
+		}
+		return 0, logPath
+	}
+
+	th := ui.Stdout()
+	eth := ui.Stderr()
+	fmt.Print(th.Banner(version, "上海科技大学 aTrust 单文件 CLI"))
+	if *foreground {
+		fmt.Print(th.StartGuide(cfg.HTTPBind, cfg.SocksBind, string(cfg.ProxyMode), logPath))
+	} else {
+		fmt.Printf("%s %s（完成后将转入后台无窗常驻；前台模式加 %s）\n",
+			th.Info("[INFO]"), th.Dim("日志文件："+logPath), th.Cmd("--foreground"))
+	}
 
 	type updateResult struct {
 		info updater.Info
@@ -263,14 +295,186 @@ func cmdStartWithLogPath(args []string) (int, string) {
 				logger.Warn("updater", "update_check_failed", fmt.Sprintf("检查更新失败：%s", uerr.Error()))
 			} else if info.HasUpdate {
 				logger.Info("updater", "update_available",
-					fmt.Sprintf("发现新版本 %s（当前 %s）：%s；停止时可按 y 一键更新，或运行 shtech-connect update",
+					fmt.Sprintf("发现新版本 %s（当前 %s）：%s；退出时可按 y 一键更新，或运行 shtech-connect update",
 						info.LatestVersion, info.CurrentVersion, info.ReleaseURL))
 			}
 			updateCh <- updateResult{info: info, err: uerr}
 		}()
 	}
 
+	promptUpdate := func(waitTimeout time.Duration, afterDaemonSpawn bool) bool {
+		if updateCh == nil || *noPause || !term.IsTerminal(int(os.Stdin.Fd())) {
+			return false
+		}
+		var ur updateResult
+		got := false
+		if waitTimeout > 0 {
+			select {
+			case ur = <-updateCh:
+				got = true
+			case <-time.After(waitTimeout):
+			}
+		} else {
+			select {
+			case ur = <-updateCh:
+				got = true
+			default:
+			}
+		}
+		if !got || ur.err != nil || !ur.info.HasUpdate {
+			return false
+		}
+		fmt.Printf("\n%s 发现新版本 %s（当前 %s）\n", th.LevelTag("INFO"), th.Accent(ur.info.LatestVersion), th.Dim(ur.info.CurrentVersion))
+		fmt.Printf("  发布页：%s\n", th.URL(ur.info.ReleaseURL))
+		fmt.Print(th.Key("是否立即从 GitHub 下载、校验 SHA256 并自动更新？[y/N]："))
+		ans, _ := bufio.NewReader(os.Stdin).ReadString('\n')
+		ans = strings.ToLower(strings.TrimSpace(ans))
+		if ans != "y" && ans != "yes" {
+			return true
+		}
+		exe, eErr := os.Executable()
+		if eErr != nil {
+			fmt.Fprintf(os.Stderr, "%s 无法获取当前程序路径：%v\n", eth.LevelTag("ERR"), eErr)
+			return true
+		}
+		fmt.Println(th.Dim("正在下载并校验 SHA256..."))
+		uctx, ucancel := context.WithTimeout(context.Background(), 60*time.Second)
+		aErr := updater.NewClient().Apply(uctx, ur.info, exe)
+		ucancel()
+		if aErr != nil {
+			logger.Error("updater", "update_apply_failed", aErr.Error())
+			fmt.Fprintf(os.Stderr, "%s 自动更新失败：%s\n", eth.LevelTag("ERR"), eth.Err(aErr.Error()))
+			fmt.Fprintf(os.Stderr, "  手动下载：%s\n", eth.URL(ur.info.ReleaseURL))
+			return true
+		}
+		logger.Info("updater", "update_applied", fmt.Sprintf("updated %s -> %s", version, ur.info.LatestVersion))
+		if afterDaemonSpawn {
+			fmt.Printf("%s 已更新至 %s！下次运行 %s 生效。\n", th.LevelTag("OK"), th.OK(ur.info.LatestVersion), th.Cmd("shtech-connect stop && shtech-connect start"))
+		} else {
+			fmt.Printf("%s 已更新至 %s！重新启动 shtech-connect 即可使用新版本。\n", th.LevelTag("OK"), th.OK(ur.info.LatestVersion))
+		}
+		return true
+	}
+
 	eng := engine.New(cfg, logger, version)
+	if !*foreground {
+		// 1. If a healthy instance is already running, report and exit cleanly.
+		if existing, rErr := runtime.ReadInfo(cfg.RuntimeFile()); rErr == nil {
+			if live, qErr := runtime.QueryStatus(existing); qErr == nil {
+				fmt.Printf("%s shtech-connect 已在后台运行（PID=%s 状态=%s 版本=%s）\n",
+					th.LevelTag("OK"), th.Bold(fmt.Sprint(live.PID)), th.StateText(live.State), th.Accent(live.Version))
+				fmt.Printf("  本地代理：HTTP %s | SOCKS5 %s\n", th.URL("http://"+live.HTTPBind), th.URL("socks5://"+live.SocksBind))
+				fmt.Printf("  管理命令：%s  |  %s\n", th.Cmd("shtech-connect status"), th.Cmd("shtech-connect stop"))
+				promptUpdate(0, true)
+				if !*noPause && pauseCheck() {
+					fmt.Fprint(os.Stderr, "\n按回车键关闭窗口...")
+					_, _ = bufio.NewReader(os.Stdin).ReadString('\n')
+				}
+				return 0, logPath
+			}
+		}
+
+		// 2. Foreground preflight & interactive auth (stays in window for login/captcha/errors).
+		if err := eng.PreflightAuth(ctx); err != nil {
+			redacted := obs.Redact(err.Error())
+			fmt.Fprintf(os.Stderr, "\n%s %s\n", eth.LevelTag("ERR"), eth.Err("启动前认证失败："+redacted))
+			fmt.Fprintf(os.Stderr, "%s\n", eth.Accent(formatStartErrorHint(redacted)))
+			fmt.Fprintf(os.Stderr, "%s %s\n", eth.Key("可追溯日志："), eth.Path(logPath))
+			promptUpdate(1500*time.Millisecond, false)
+			if !*noPause {
+				waitExitIfStandalone(1, logPath)
+			}
+			return 1, logPath
+		}
+
+		// 3. Spawn detached windowless daemon child.
+		exePath, err := os.Executable()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "%s 获取当前程序路径失败：%v\n", eth.LevelTag("ERR"), err)
+			if !*noPause {
+				waitExitIfStandalone(1, logPath)
+			}
+			return 1, logPath
+		}
+		childArgs := []string{"start", "--daemon-child", "--proxy", string(cfg.ProxyMode), "--no-pause", "--no-update-check"}
+		if cfg.Debug {
+			childArgs = append(childArgs, "--debug")
+		}
+		if *stateDir != "" {
+			childArgs = append(childArgs, "--state-dir", cfg.StateDir)
+		}
+		childPID, err := daemon.SpawnDetached(exePath, childArgs, []string{"SHTECH_NO_PAUSE=1"})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "%s 拉起后台守护进程失败：%v\n", eth.LevelTag("ERR"), err)
+			if !*noPause {
+				waitExitIfStandalone(1, logPath)
+			}
+			return 1, logPath
+		}
+		fmt.Printf("%s 认证通过，正在拉起后台无窗服务（PID=%d），等待隧道就绪...\n", th.Info("[INFO]"), childPID)
+
+		// 4. Wait until child reports HEALTHY (or fails fast).
+		deadline := time.Now().Add(25 * time.Second)
+		var readyInfo *runtime.Info
+		var failReason string
+		for time.Now().Before(deadline) {
+			if info, rErr := runtime.ReadInfo(cfg.RuntimeFile()); rErr == nil && info.PID == childPID {
+				if live, qErr := runtime.QueryStatus(info); qErr == nil {
+					if live.State == string(engine.StateHealthy) {
+						readyInfo = &live
+						break
+					}
+					if live.State == string(engine.StateFailed) {
+						failReason = live.LastError
+						break
+					}
+				}
+			}
+			time.Sleep(250 * time.Millisecond)
+		}
+		if readyInfo == nil {
+			if failReason == "" {
+				failReason = "等待后台进程进入 HEALTHY 状态超时（25s）"
+			}
+			fmt.Fprintf(os.Stderr, "\n%s %s\n", eth.LevelTag("ERR"), eth.Err("后台启动失败："+failReason))
+			if recent, lErr := obs.ReadEvents(logPath, obs.Query{MinLevel: "warn", Tail: 5}); lErr == nil && len(recent) > 0 {
+				fmt.Fprintln(os.Stderr, eth.Key("最近警告/错误日志："))
+				for _, ev := range recent {
+					fmt.Fprintf(os.Stderr, "  %s %s %s\n", eth.Dim(ev.TS), eth.LevelTag(ev.Level), ev.Msg)
+				}
+			}
+			fmt.Fprintf(os.Stderr, "%s %s\n", eth.Key("完整日志："), eth.Path(logPath))
+			promptUpdate(1500*time.Millisecond, false)
+			if !*noPause {
+				waitExitIfStandalone(1, logPath)
+			}
+			return 1, logPath
+		}
+
+		fmt.Println(th.Rule())
+		fmt.Printf("%s %s\n", th.LevelTag("OK"), th.OK(fmt.Sprintf("已转入后台无窗常驻运行（PID=%d，状态=%s）", readyInfo.PID, readyInfo.State)))
+		fmt.Printf("  本地代理：%s | %s（策略：%s）\n", th.URL("http://"+readyInfo.HTTPBind), th.URL("socks5://"+readyInfo.SocksBind), th.Bold(string(readyInfo.ProxyMode)))
+		if readyInfo.VirtualIP != "" {
+			fmt.Printf("  虚拟 IP ：%s\n", th.Info(readyInfo.VirtualIP))
+		}
+		if readyInfo.Nodes != nil && len(readyInfo.Nodes.BestNodes) > 0 {
+			var pairs []string
+			for _, n := range readyInfo.Nodes.BestNodes {
+				pairs = append(pairs, n)
+			}
+			fmt.Printf("  网关节点：%s\n", th.URL(strings.Join(pairs, ", ")))
+		}
+		fmt.Printf("  常用命令：%s  |  %s  |  %s  |  %s\n",
+			th.Cmd("shtech-connect status"), th.Cmd("shtech-connect doctor"),
+			th.Cmd("shtech-connect logs --level warn"), th.Cmd("shtech-connect stop"))
+		fmt.Printf("  日志文件：%s\n", th.Path(logPath))
+		fmt.Println(th.Dim("  现在可以安全关闭本窗口，VPN 将继续在后台运行。"))
+		fmt.Println(th.Rule())
+		promptUpdate(0, true)
+		return 0, logPath
+	}
+
+	// Explicit --foreground mode runs in the current console.
 	runErr := eng.Run(ctx)
 	exitCode := 0
 	if runErr != nil {
@@ -281,56 +485,11 @@ func cmdStartWithLogPath(args []string) (int, string) {
 		fmt.Fprintf(os.Stderr, "%s %s\n", eth.Key("可追溯日志："), eth.Path(logPath))
 	}
 
-	// Before pausing/closing an interactive console, surface any update result
-	// and let the user choose y/N to download & apply from GitHub.
-	promptedUpdate := false
-	if updateCh != nil && !*noPause && term.IsTerminal(int(os.Stdin.Fd())) {
-		var ur updateResult
-		got := false
-		if exitCode != 0 {
-			select {
-			case ur = <-updateCh:
-				got = true
-			case <-time.After(1500 * time.Millisecond):
-			}
-		} else {
-			select {
-			case ur = <-updateCh:
-				got = true
-			default:
-			}
-		}
-		if got && ur.err == nil && ur.info.HasUpdate {
-			promptedUpdate = true
-			fmt.Printf("\n%s 发现新版本 %s（当前 %s）\n", th.LevelTag("INFO"), th.Accent(ur.info.LatestVersion), th.Dim(ur.info.CurrentVersion))
-			fmt.Printf("  发布页：%s\n", th.URL(ur.info.ReleaseURL))
-			fmt.Print(th.Key("是否立即从 GitHub 下载、校验 SHA256 并自动更新？[y/N]："))
-			ans, _ := bufio.NewReader(os.Stdin).ReadString('\n')
-			ans = strings.ToLower(strings.TrimSpace(ans))
-			if ans == "y" || ans == "yes" {
-				if exe, eErr := os.Executable(); eErr != nil {
-					fmt.Fprintf(os.Stderr, "%s 无法获取当前程序路径：%v\n", eth.LevelTag("ERR"), eErr)
-				} else {
-					fmt.Println(th.Dim("正在下载并校验 SHA256..."))
-					uctx, ucancel := context.WithTimeout(context.Background(), 60*time.Second)
-					aErr := updater.NewClient().Apply(uctx, ur.info, exe)
-					ucancel()
-					if aErr != nil {
-						logger.Error("updater", "update_apply_failed", aErr.Error())
-						fmt.Fprintf(os.Stderr, "%s 自动更新失败：%s\n", eth.LevelTag("ERR"), eth.Err(aErr.Error()))
-						fmt.Fprintf(os.Stderr, "  手动下载：%s\n", eth.URL(ur.info.ReleaseURL))
-						if exitCode == 0 {
-							exitCode = 1
-						}
-					} else {
-						logger.Info("updater", "update_applied", fmt.Sprintf("updated %s -> %s", version, ur.info.LatestVersion))
-						fmt.Printf("%s 已更新至 %s！重新启动 shtech-connect 即可使用新版本。\n", th.LevelTag("OK"), th.OK(ur.info.LatestVersion))
-					}
-				}
-			}
-		}
+	waitTimeout := time.Duration(0)
+	if exitCode != 0 {
+		waitTimeout = 1500 * time.Millisecond
 	}
-
+	promptedUpdate := promptUpdate(waitTimeout, false)
 	if !*noPause {
 		if exitCode != 0 {
 			waitExitIfStandalone(exitCode, logPath)

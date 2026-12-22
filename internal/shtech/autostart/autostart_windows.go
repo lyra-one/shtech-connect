@@ -15,7 +15,8 @@ const (
 )
 
 func enableOS(exePath string, proxyMode config.ProxyMode) (Status, error) {
-	cmd := fmt.Sprintf(`"%s" start --proxy %s`, exePath, proxyMode)
+	// Starts in default detached mode (no persistent console window) and suppresses pause on exit.
+	cmd := fmt.Sprintf(`"%s" start --proxy %s --no-pause`, exePath, proxyMode)
 	k, _, err := registry.CreateKey(registry.CURRENT_USER, runKeyPath, registry.SET_VALUE)
 	if err != nil {
 		return Status{}, err

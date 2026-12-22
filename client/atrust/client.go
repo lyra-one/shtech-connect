@@ -361,6 +361,53 @@ func SetTrusted(serverAddress string, serverPort int, authData []byte, trusted b
 	}
 }
 
+// PreflightAuth validates or refreshes the aTrust session (including interactive
+// login callbacks and optional auto-trust) without opening tunnels or listeners,
+// so a foreground launcher can verify credentials before spawning a headless daemon.
+func PreflightAuth(options SetupOptions, underlayDialer client.UnderlayDialer, tlsKeyLogWriter io.Writer) ([]byte, error) {
+	if underlayDialer == nil {
+		return nil, errors.New("underlay dialer is required")
+	}
+	var clientAuthData auth.ClientAuthData
+	if len(options.ClientData) > 0 {
+		if err := json.Unmarshal(options.ClientData, &clientAuthData); err != nil {
+			return nil, err
+		}
+	}
+	if clientAuthData.DeviceID == "" {
+		clientAuthData.DeviceID = strings.ToLower(randHex(32))
+	}
+	var serverHost string
+	if options.ServerPort == 443 {
+		serverHost = options.ServerAddress
+	} else {
+		serverHost = fmt.Sprintf("%s:%d", options.ServerAddress, options.ServerPort)
+	}
+	sess := auth.NewSession(serverHost, tlsKeyLogWriter, underlayDialer.DialContext)
+	serverVersionInfo, manifestErr := sess.ServerVersionInfo()
+	serverVersionInfo, err := resolveServerVersionInfo(clientAuthData.ServerVersionInfo, serverVersionInfo, manifestErr)
+	if err != nil {
+		return nil, err
+	}
+	clientAuthData.ServerVersionInfo = serverVersionInfo
+	if _, err := auth.ParseServerVersionInfo(serverVersionInfo); err != nil {
+		return nil, err
+	}
+	loginResult, err := sess.Login(options.LoginMethod, auth.LoginOptions{
+		DeviceID:   clientAuthData.DeviceID,
+		Cookies:    clientAuthData.Cookies,
+		TOTPSecret: options.TOTPSecret,
+	})
+	if err != nil {
+		return nil, err
+	}
+	clientAuthData.Cookies = loginResult.Cookies
+	if options.AutoTrustDevice {
+		tryAutoTrustDevice(sess)
+	}
+	return json.Marshal(clientAuthData)
+}
+
 func (c *Client) Setup(options SetupOptions) ([]byte, error) {
 	if c.underlayDialer == nil {
 		return nil, errors.New("underlay dialer is required")

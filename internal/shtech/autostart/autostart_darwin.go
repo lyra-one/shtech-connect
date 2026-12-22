@@ -38,6 +38,7 @@ func enableOS(exePath string, proxyMode config.ProxyMode) (Status, error) {
   <array>
     <string>%s</string>
     <string>start</string>
+    <string>--foreground</string>
     <string>--proxy</string>
     <string>%s</string>
   </array>

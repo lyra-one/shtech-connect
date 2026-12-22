@@ -80,8 +80,9 @@ CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o shtech-connect ./cmd/shtech
 # 1. 配置学校账号与密码（Windows DPAPI / macOS Keychain）
 shtech-connect login
 
-# 2. 启动 VPN（后台探测、断线自愈，默认代理策略 auto）
+# 2. 启动 VPN（前台完成校验/登录，就绪后自动转入后台无窗常驻）
 shtech-connect start --proxy auto
+# 如需留在当前终端实时看日志，可加 --foreground
 
 # 3. 查看隧道状态、节点与环境体检
 shtech-connect status
@@ -151,7 +152,7 @@ shtech-connect clash snippet --os windows
 
 | 命令 | 说明 |
 | --- | --- |
-| `shtech-connect [start] [--proxy auto\|global\|off] [--debug] [--state-dir DIR]` | 启动 VPN、探测自愈并按策略管理系统代理 |
+| `shtech-connect [start] [--proxy auto\|global\|off] [--foreground] [--debug] [--no-pause] [--no-update-check] [--state-dir DIR]` | 前台鉴权后转入后台无窗常驻（`--foreground` 保持前台输出） |
 | `shtech-connect status [--json] [--state-dir DIR]` | 实测 HTTP/SOCKS5 隧道，显示进程、节点、虚拟 IP、代理与 Clash 状态 |
 | `shtech-connect stop [--state-dir DIR]` | 通过本机令牌鉴权的控制接口优雅停止并还原系统代理 |
 | `shtech-connect doctor [--state-dir DIR]` | 逐项检查状态目录、凭据、网关、DNS、CAS 登录页、Clash 规则与隧道 |

@@ -8,7 +8,7 @@
    - Logged per-node unreachable probe details (`success=X/3`).
    - Exposed `Client.NodeStatus()` snapshot for `status` and `runtime.json`, and `Client.GatewayAddrs()` for loopback protection.
    - Added staggered multi-gateway TLS racing (`raceDialTLS` / `dialNodeTLS`) with failure cooldown and winner promotion, reusing the winning TLS socket directly for tunnel auth.
-   - Added `AutoTrustDevice` option in `SetupOptions` and `QueryTrustedDevices(...)` helper, and updated `SetTrusted(...)` to use `QueryDeviceResult.IsTrusted()`.
+   - Added `AutoTrustDevice` option in `SetupOptions`, `QueryTrustedDevices(...)`, and `PreflightAuth(...)` helpers, and updated `SetTrusted(...)` to use `QueryDeviceResult.IsTrusted()`.
 3. **`resolve/resolver.go`** (`2026-12-21`):
    - Recorded `remoteDNSAddr` and `secondaryDNSAddr`, added `RewriteDNSError` to replace Go's misleading system resolver address (e.g. Tailscale MagicDNS `[fd7a:115c:a1e0::53]:53`) with the actual tunnel DNS upstream.
    - Added `WARN` detection when `secondaryResolver` returns Clash/TUN Fake-IP addresses (`198.18.0.0/16` or `198.19.0.0/16`).

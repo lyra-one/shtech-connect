@@ -608,6 +608,69 @@ func (e *Engine) startSession(ctx context.Context, traceID string, dnsAddr strin
 	return &sessionHandle{client: vpnClient, close: closeFn}, nil
 }
 
+// PreflightAuth completes session validation or interactive CAS login in the
+// foreground console and persists refreshed client-data.json atomically before
+// launching a detached background daemon.
+func (e *Engine) PreflightAuth(ctx context.Context) error {
+	upstreamlog.SetOutput(e.logger.BridgeWriter("upstream"))
+	if e.cfg.Debug {
+		upstreamlog.EnableDebug()
+	}
+	traceID := obs.NewTraceID()
+	dnsSrv, err := dnsfallback.Start(e.cfg.ServerAddress, e.cfg.GatewayFallbackIP, func(level, msg string) {
+		if level == "warn" {
+			e.logger.Warn("dns", "gateway_dns_fallback", msg, slog.String("trace_id", traceID))
+		} else {
+			e.logger.Info("dns", "gateway_dns_resolved", msg, slog.String("trace_id", traceID))
+		}
+	})
+	if err != nil {
+		return err
+	}
+	defer dnsSrv.Close()
+
+	raw, recovered, backup := loadClientDataSafe(e.cfg.ClientDataFile())
+	if recovered {
+		e.logger.Warn("auth", "corrupt_client_data",
+			fmt.Sprintf("corrupt client-data.json moved aside to %s; starting fresh login", filepath.Base(backup)),
+			slog.String("trace_id", traceID))
+	}
+
+	underlayDialer, err := underlay.New(underlay.Options{
+		AutoDetect:     true,
+		LocalDNSServer: dnsSrv.Addr(),
+	})
+	if err != nil {
+		return fmt.Errorf("create underlay dialer: %w", err)
+	}
+	defer func() { _ = underlayDialer.Close() }()
+
+	loginMethod, err := auth.NewLoginMethod(auth.LoginMethodOptions{
+		AuthType:            e.cfg.AuthType,
+		Domain:              e.cfg.LoginDomain,
+		CASCallbackProvider: func(string) (string, error) { return e.acquireCASCallback(ctx, traceID) },
+	})
+	if err != nil {
+		return fmt.Errorf("configure aTrust login: %w", err)
+	}
+	e.setState(StateConnecting, traceID, "verifying session before background launch")
+	newClientData, err := atrustclient.PreflightAuth(atrustclient.SetupOptions{
+		ServerAddress:   e.cfg.ServerAddress,
+		ServerPort:      e.cfg.ServerPort,
+		LoginMethod:     loginMethod,
+		ClientData:      raw,
+		AutoTrustDevice: e.cfg.AutoTrust,
+	}, underlayDialer, nil)
+	if err != nil {
+		return fmt.Errorf("aTrust setup failed: %w", err)
+	}
+	if err := config.WriteFileAtomic(e.cfg.ClientDataFile(), newClientData, 0o600); err != nil {
+		e.logger.Warn("auth", "save_client_data_failed", "failed to save session cache",
+			slog.String("trace_id", traceID), slog.String("err", err.Error()))
+	}
+	return nil
+}
+
 func (e *Engine) Run(ctx context.Context) error {
 	upstreamlog.SetOutput(e.logger.BridgeWriter("upstream"))
 	if e.cfg.Debug {
