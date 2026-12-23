@@ -115,12 +115,12 @@ CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o shtech-connect ./cmd/shtech
 # 1. 配置学校账号与密码（Windows DPAPI / macOS Keychain）
 shtech-connect login
 
-# 2. 启动 VPN（前台完成校验/登录，就绪后自动转入后台无窗常驻）
-shtech-connect start --proxy auto
-# 如需留在当前终端实时看日志，可加 --foreground
+# 2. 启动 VPN（未运行则前台鉴权后转入后台无窗常驻；已在运行则直接实时探测诊断并在异常时自动重连）
+shtech-connect
+# 如需指定策略或留在当前终端实时看日志：
+shtech-connect start --proxy auto --foreground
 
-# 3. 查看隧道状态、节点与环境体检
-shtech-connect status
+# 3. 环境逐项体检（如需脚本 JSON 输出也保留 shtech-connect status --json）
 shtech-connect doctor
 
 # 4. 查询日志或获取日志文件路径
@@ -196,8 +196,8 @@ shtech-connect clash snippet --os windows
 
 | 命令 | 说明 |
 | --- | --- |
-| `shtech-connect [start] [--proxy auto\|pac\|global\|off] [--foreground] [--debug] [--no-pause] [--no-update-check] [--state-dir DIR]` | 前台鉴权后转入后台无窗常驻（`auto` 默认 PAC 分流，`global` 为可选全局模式） |
-| `shtech-connect status [--json] [--state-dir DIR]` | 实测 HTTP/SOCKS5 隧道，显示进程、节点、虚拟 IP、代理/PAC 与 Clash 状态 |
+| `shtech-connect [start] [--proxy auto\|pac\|global\|off] [--foreground] [--debug] [--no-pause] [--no-update-check] [--state-dir DIR]` | 未运行则鉴权后后台常驻；已在运行则直接实测隧道诊断，异常时立即触发重连（`auto` 默认 PAC 分流，`global` 为可选全局模式） |
+| `shtech-connect status [--json] [--state-dir DIR]` | 实测 HTTP/SOCKS5 隧道并输出状态（主要供脚本 `--json` 使用；交互场景直接运行 `shtech-connect` 即可诊断） |
 | `shtech-connect stop [--state-dir DIR]` | 通过本机令牌鉴权的控制接口优雅停止并还原系统代理/PAC |
 | `shtech-connect doctor [--state-dir DIR]` | 逐项检查状态目录、凭据、网关、DNS、CAS 登录页、Clash 规则、系统代理/PAC 与隧道 |
 | `shtech-connect pac [--print] [--output FILE] [--json] [--state-dir DIR]` | 查看智能分流 PAC 规则汇总（过滤泛顶级域后的域名与 CIDR），或打印/导出 `proxy.pac` |

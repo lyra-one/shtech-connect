@@ -128,6 +128,50 @@ func formatStartErrorHintWithCmd(errMsg, cli string) string {
 	}
 }
 
+func isLiveHealthy(live runtime.Info, res probe.DualResult) bool {
+	return live.State == string(engine.StateHealthy) && res.OK
+}
+
+func printLiveDiagnostic(th ui.Theme, live runtime.Info, res probe.DualResult, sp sysproxy.State, cs clash.Status, logPath string) {
+	okText := "异常"
+	if res.OK {
+		okText = "正常"
+	}
+	fmt.Printf("  隧道实测：%s（%s） | HTTP %s%s | SOCKS5 %s%s\n",
+		th.StateText(string(res.Code)), th.StateText(okText),
+		th.StateText(string(res.HTTP.Code)), th.Dim(fmt.Sprintf("(%dms)", res.HTTP.LatencyMS)),
+		th.StateText(string(res.SOCKS5.Code)), th.Dim(fmt.Sprintf("(%dms)", res.SOCKS5.LatencyMS)))
+	if !res.HTTP.OK || !res.SOCKS5.OK {
+		fmt.Printf("  通道详情：HTTP=%s | SOCKS5=%s\n", res.HTTP.Message, res.SOCKS5.Message)
+	}
+	proxyPart := fmt.Sprintf("全局=%v %q", sp.Enabled, sp.Server)
+	if sp.AutoConfigURL != "" && !sp.Enabled {
+		proxyPart = "PAC=" + sp.AutoConfigURL
+	}
+	fmt.Printf("  本地代理：HTTP %s | SOCKS5 %s | %s\n", th.URL("http://"+live.HTTPBind), th.URL("socks5://"+live.SocksBind), th.Dim(proxyPart))
+	if live.VirtualIP != "" || (live.Nodes != nil && len(live.Nodes.BestNodes) > 0) {
+		var nodeText string
+		if live.Nodes != nil && len(live.Nodes.BestNodes) > 0 {
+			major := live.Nodes.BestNodes[live.Nodes.MajorGroup]
+			if major != "" {
+				nodeText = major
+			} else {
+				for _, n := range live.Nodes.BestNodes {
+					nodeText = n
+					break
+				}
+			}
+		}
+		fmt.Printf("  虚拟 IP ：%s | 节点：%s\n", th.Info(live.VirtualIP), th.URL(nodeText))
+	}
+	clashText := cs.Summary
+	if cs.Running && (!cs.HasProcessDir || !cs.HasAuthCIDR || !cs.HasVPNRule || !cs.HasIDSRule) {
+		clashText = th.Warn(cs.Summary)
+	}
+	fmt.Printf("  Clash   ：%s\n", clashText)
+	fmt.Printf("  日志文件：%s\n", th.Path(logPath))
+}
+
 func run(args []string) int {
 	code, _ := runWithLogPath(args)
 	return code
@@ -402,18 +446,30 @@ func cmdStartWithLogPath(args []string) (int, string) {
 
 	eng := engine.New(cfg, logger, version)
 	if !*foreground {
-		// 1. If an instance is already running, report accurately; if unhealthy, show the
-		// error and trigger immediate probe/recovery instead of misleadingly printing [OK].
+		// 1. If an instance is already running, always perform a live end-to-end diagnostic
+		// (never trust cached HEALTHY state alone) and immediately trigger /recover if broken.
 		if existing, rErr := runtime.ReadInfo(cfg.RuntimeFile()); rErr == nil {
 			if live, qErr := runtime.QueryStatus(existing); qErr == nil {
-				if live.State == string(engine.StateHealthy) {
-					fmt.Printf("%s shtech-connect 已在后台运行（PID=%s 状态=%s 版本=%s）\n",
+				probeTarget := cfg.ProbeTarget
+				httpBind, socksBind := live.HTTPBind, live.SocksBind
+				if httpBind == "" {
+					httpBind = cfg.HTTPBind
+				}
+				if socksBind == "" {
+					socksBind = cfg.SocksBind
+				}
+				liveProbe := probe.ProbeBoth(httpBind, socksBind, probeTarget, 3*time.Second)
+				sp, _ := sysproxy.Current()
+				cs := clash.Inspect(filepath.Base(exePathHint))
+
+				if isLiveHealthy(live, liveProbe) {
+					fmt.Printf("%s shtech-connect 运行正常（PID=%s 状态=%s 版本=%s）\n",
 						th.LevelTag("OK"), th.Bold(fmt.Sprint(live.PID)), th.StateText(live.State), th.Accent(live.Version))
-					fmt.Printf("  本地代理：HTTP %s | SOCKS5 %s\n", th.URL("http://"+live.HTTPBind), th.URL("socks5://"+live.SocksBind))
+					printLiveDiagnostic(th, live, liveProbe, sp, cs, logPath)
 					if live.PACURL != "" && (live.ProxyMode == config.ProxyModeAuto || live.ProxyMode == config.ProxyModePAC) {
-						fmt.Printf("  智能分流：%s\n", th.URL(live.PACURL))
+						fmt.Printf("  PAC 地址：%s\n", th.URL(live.PACURL))
 					}
-					fmt.Printf("  管理命令：%s  |  %s\n", th.Cmd(cli+" status"), th.Cmd(cli+" stop"))
+					fmt.Printf("  管理命令：再运行 %s 可复诊  |  %s\n", th.Cmd(cli), th.Cmd(cli+" stop"))
 					if hint := ui.CurrentPathHint(exePathHint, inPath); hint != "" {
 						fmt.Printf("  %s\n", th.Dim(hint))
 					}
@@ -426,11 +482,12 @@ func cmdStartWithLogPath(args []string) (int, string) {
 				}
 
 				tag := "WARN"
-				if live.State == string(engine.StateFailed) {
+				if live.State == string(engine.StateFailed) || liveProbe.Code == probe.CodeNetworkDown || liveProbe.Code == probe.CodeAuthExpired {
 					tag = "ERR"
 				}
-				fmt.Printf("%s shtech-connect 已在后台运行，但当前状态异常（PID=%s 状态=%s 版本=%s）\n",
-					th.LevelTag(tag), th.Bold(fmt.Sprint(live.PID)), th.StateText(live.State), th.Accent(live.Version))
+				fmt.Printf("%s 检测到后台隧道异常（PID=%s 后台状态=%s 实时探测=%s 版本=%s）\n",
+					th.LevelTag(tag), th.Bold(fmt.Sprint(live.PID)), th.StateText(live.State), th.StateText(string(liveProbe.Code)), th.Accent(live.Version))
+				printLiveDiagnostic(th, live, liveProbe, sp, cs, logPath)
 				if live.LastError != "" {
 					fmt.Printf("  最近异常：%s\n", eth.Err(live.LastError))
 				}
@@ -441,31 +498,34 @@ func cmdStartWithLogPath(args []string) (int, string) {
 					}
 				}
 				if recErr := runtime.RequestRecover(existing); recErr == nil {
-					fmt.Println(th.Info("  正在触发立即重连与探测（最多等待 12s）..."))
+					fmt.Println(th.Info("  正在触发立即重连与实时复诊（最多等待 12s）..."))
 					recDeadline := time.Now().Add(12 * time.Second)
 					for time.Now().Before(recDeadline) {
 						time.Sleep(500 * time.Millisecond)
 						if updated, uErr := runtime.QueryStatus(existing); uErr == nil {
 							live = updated
-							if updated.State == string(engine.StateHealthy) {
-								break
-							}
+						}
+						liveProbe = probe.ProbeBoth(httpBind, socksBind, probeTarget, 2*time.Second)
+						if isLiveHealthy(live, liveProbe) {
+							break
 						}
 					}
-					if live.State == string(engine.StateHealthy) {
-						fmt.Printf("%s 已恢复健康（PID=%d，状态=%s）\n", th.LevelTag("OK"), live.PID, th.StateText(live.State))
-						fmt.Printf("  本地代理：HTTP %s | SOCKS5 %s\n", th.URL("http://"+live.HTTPBind), th.URL("socks5://"+live.SocksBind))
+					if isLiveHealthy(live, liveProbe) {
+						fmt.Printf("%s 已恢复并实测连通（PID=%d，HTTP %dms / SOCKS5 %dms）\n",
+							th.LevelTag("OK"), live.PID, liveProbe.HTTP.LatencyMS, liveProbe.SOCKS5.LatencyMS)
 						promptUpdate(0, true)
 						return 0, logPath
 					}
 				}
-				fmt.Fprintf(os.Stderr, "\n%s 隧道仍未恢复（状态=%s）。\n", eth.LevelTag("ERR"), live.State)
+				fmt.Fprintf(os.Stderr, "\n%s 隧道仍未恢复（后台状态=%s 实时探测=%s）。\n", eth.LevelTag("ERR"), live.State, liveProbe.Code)
+				if !liveProbe.HTTP.OK || !liveProbe.SOCKS5.OK {
+					fmt.Fprintf(os.Stderr, "  实时错误：HTTP=%s | SOCKS5=%s\n", eth.Err(liveProbe.HTTP.Message), eth.Err(liveProbe.SOCKS5.Message))
+				}
 				if live.LastError != "" {
-					fmt.Fprintf(os.Stderr, "  最新错误：%s\n", eth.Err(live.LastError))
+					fmt.Fprintf(os.Stderr, "  最新异常：%s\n", eth.Err(live.LastError))
 				}
 				fmt.Fprintf(os.Stderr, "  排查建议：确认本机网络可用后运行 %s 或 %s；如需彻底重启可先 %s。\n",
 					th.Cmd(cli+" doctor"), th.Cmd(cli+" logs --level warn --tail 20"), th.Cmd(cli+" stop"))
-				fmt.Fprintf(os.Stderr, "  日志文件：%s\n", th.Path(logPath))
 				if !*noPause {
 					waitExitIfStandalone(1, logPath)
 				}
@@ -574,8 +634,8 @@ func cmdStartWithLogPath(args []string) (int, string) {
 			}
 			fmt.Printf("  网关节点：%s\n", th.URL(strings.Join(pairs, ", ")))
 		}
-		fmt.Printf("  常用命令：%s  |  %s  |  %s  |  %s\n",
-			th.Cmd(cli+" status"), th.Cmd(cli+" doctor"),
+		fmt.Printf("  常用命令：再运行 %s 实时诊断  |  %s  |  %s  |  %s\n",
+			th.Cmd(cli), th.Cmd(cli+" doctor"),
 			th.Cmd(cli+" logs --level warn"), th.Cmd(cli+" stop"))
 		if hint := ui.CurrentPathHint(exePathHint, inPath); hint != "" {
 			fmt.Printf("  %s\n", th.Dim(hint))
