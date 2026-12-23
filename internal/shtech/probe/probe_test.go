@@ -59,8 +59,14 @@ func TestProbeHTTPAndSOCKS5(t *testing.T) {
 	if r := ProbeHTTP(startFakeHTTPProxy(t, 500, "no available aTrust node"), "10.19.29.162:22", time.Second); r.Code != CodeNoNode {
 		t.Fatalf("expected NO_NODE, got %+v", r)
 	}
+	if r := ProbeHTTP(startFakeHTTPProxy(t, 500, "connect: network is unreachable"), "10.19.29.162:22", time.Second); r.Code != CodeNetworkDown {
+		t.Fatalf("expected NETWORK_DOWN, got %+v", r)
+	}
 	if r := ProbeSOCKS5(startFakeSOCKS5Proxy(t, 0x00), "10.19.29.162:22", time.Second); !r.OK {
 		t.Fatalf("expected SOCKS5 OK, got %+v", r)
+	}
+	if r := ProbeSOCKS5(startFakeSOCKS5Proxy(t, 0x03), "10.19.29.162:22", time.Second); r.Code != CodeNetworkDown {
+		t.Fatalf("expected SOCKS5 NETWORK_DOWN, got %+v", r)
 	}
 	if r := ProbeSOCKS5(startFakeSOCKS5Proxy(t, 0x08), "10.19.29.162:22", time.Second); r.Code != CodeNoNode {
 		t.Fatalf("expected SOCKS5 NO_NODE, got %+v", r)

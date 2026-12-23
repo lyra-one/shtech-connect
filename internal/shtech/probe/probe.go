@@ -20,6 +20,7 @@ const (
 	CodeAuthExpired Code = "AUTH_EXPIRED"
 	CodeNoNode      Code = "NO_NODE"
 	CodeNodeReset   Code = "NODE_RESET"
+	CodeNetworkDown Code = "NETWORK_DOWN"
 	CodeProxyDown   Code = "PROXY_DOWN"
 	CodeTimeout     Code = "TIMEOUT"
 	CodeUnknown     Code = "UNKNOWN"
@@ -86,6 +87,9 @@ func ProbeHTTP(proxyAddr, target string, timeout time.Duration) ChannelResult {
 	case strings.Contains(lower, "no available atrust node"):
 		code = CodeNoNode
 		msg = "no available aTrust node"
+	case strings.Contains(lower, "network is unreachable") || strings.Contains(lower, "no route to host") || strings.Contains(lower, "network unreachable"):
+		code = CodeNetworkDown
+		msg = "network unreachable"
 	case strings.Contains(lower, "connection reset"):
 		code = CodeNodeReset
 		msg = "aTrust node connection reset"
@@ -180,7 +184,10 @@ func ProbeSOCKS5(proxyAddr, target string, timeout time.Duration) ChannelResult 
 		reason = fmt.Sprintf("reply code %d", reply[1])
 	}
 	code := CodeUnknown
-	if reply[1] == 0x08 {
+	switch reply[1] {
+	case 0x03, 0x04:
+		code = CodeNetworkDown
+	case 0x08:
 		code = CodeNoNode
 	}
 	return ChannelResult{Channel: "socks5", Code: code, LatencyMS: lat, RawStatus: int(reply[1]), Message: reason}

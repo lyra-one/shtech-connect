@@ -879,12 +879,20 @@ func (e *Engine) Run(ctx context.Context) error {
 	e.gatewayDNS = dnsSrv.Addr()
 	e.mu.Unlock()
 
+	recoverCh := make(chan struct{}, 1)
 	var ctrl *runtime.Server
-	ctrl, err = runtime.StartServer(
+	ctrl, err = runtime.StartServerWithRecover(
 		func() runtime.Info { return e.snapshot(ctrl) },
 		func() {
 			e.logger.Info("engine", "shutdown_requested", "shutdown requested via control endpoint")
 			cancel()
+		},
+		func() {
+			select {
+			case recoverCh <- struct{}{}:
+				e.logger.Info("engine", "recover_requested", "immediate probe/recovery requested via control endpoint")
+			default:
+			}
 		},
 	)
 	if err != nil {
@@ -942,68 +950,71 @@ func (e *Engine) Run(ctx context.Context) error {
 
 	consecutiveFails := 0
 	for {
+		forcedRecover := false
 		select {
 		case <-runCtx.Done():
 			e.setState(StateStopped, traceID, "shutdown signal received")
 			persistRuntime()
 			return nil
+		case <-recoverCh:
+			forcedRecover = true
 		case <-ticker.C:
-			pt := obs.NewTraceID()
-			res := e.checkAndUpdate(pt, persistRuntime)
-			if res.OK {
-				consecutiveFails = 0
-				continue
-			}
-			consecutiveFails++
-			e.logger.Warn("probe", "probe_failed",
-				fmt.Sprintf("consecutive=%d/%d code=%s http=%q socks5=%q",
-					consecutiveFails, e.cfg.WatchMaxFails, res.Code, res.HTTP.Message, res.SOCKS5.Message),
-				slog.String("trace_id", pt),
-			)
-			needRelogin := res.Code == probe.CodeAuthExpired
-			if !needRelogin && consecutiveFails < e.cfg.WatchMaxFails {
-				e.setState(StateDegraded, pt, fmt.Sprintf("probe failed (%s)", res.Code))
-				persistRuntime()
-				continue
-			}
-			if needRelogin {
-				e.mu.RLock()
-				last := e.lastReloginAt
-				e.mu.RUnlock()
-				if !last.IsZero() && time.Since(last) < time.Duration(e.cfg.ReloginCooldownSec)*time.Second {
-					e.logger.Warn("auth", "relogin_cooldown",
-						fmt.Sprintf("invalid SID detected but relogin cooldown active (%ds remaining)", e.cfg.ReloginCooldownSec-int(time.Since(last).Seconds())),
-						slog.String("trace_id", pt))
-					continue
-				}
-				e.mu.Lock()
-				e.lastReloginAt = time.Now()
-				e.mu.Unlock()
-			}
-			e.setState(StateRecovering, pt, fmt.Sprintf("recovering (code=%s relogin=%t)", res.Code, needRelogin))
-			persistRuntime()
-			if sess != nil {
-				sess.close()
-				sess = nil
-			}
-			time.Sleep(500 * time.Millisecond)
-			newSess, recErr := e.startSession(runCtx, pt, dnsSrv.Addr(), needRelogin)
-			if recErr != nil {
-				e.recordError(recErr)
-				e.setState(StateDegraded, pt, recErr.Error())
-				e.logger.Error("engine", "recover_failed", "recovery failed",
-					slog.String("trace_id", pt), slog.String("err", recErr.Error()))
-				if strings.Contains(recErr.Error(), "CAPTCHA_REQUIRED") || strings.Contains(recErr.Error(), "CAS_AUTH_FAILED") {
-					return recErr
-				}
-				persistRuntime()
-				continue
-			}
-			sess = newSess
-			consecutiveFails = 0
-			time.Sleep(300 * time.Millisecond)
-			e.checkAndUpdate(pt, persistRuntime)
 		}
+		pt := obs.NewTraceID()
+		res := e.checkAndUpdate(pt, persistRuntime)
+		if res.OK {
+			consecutiveFails = 0
+			continue
+		}
+		consecutiveFails++
+		e.logger.Warn("probe", "probe_failed",
+			fmt.Sprintf("consecutive=%d/%d code=%s http=%q socks5=%q",
+				consecutiveFails, e.cfg.WatchMaxFails, res.Code, res.HTTP.Message, res.SOCKS5.Message),
+			slog.String("trace_id", pt),
+		)
+		needRelogin := res.Code == probe.CodeAuthExpired
+		if !needRelogin && !forcedRecover && consecutiveFails < e.cfg.WatchMaxFails {
+			e.setState(StateDegraded, pt, fmt.Sprintf("probe failed (%s)", res.Code))
+			persistRuntime()
+			continue
+		}
+		if needRelogin {
+			e.mu.RLock()
+			last := e.lastReloginAt
+			e.mu.RUnlock()
+			if !last.IsZero() && time.Since(last) < time.Duration(e.cfg.ReloginCooldownSec)*time.Second {
+				e.logger.Warn("auth", "relogin_cooldown",
+					fmt.Sprintf("invalid SID detected but relogin cooldown active (%ds remaining)", e.cfg.ReloginCooldownSec-int(time.Since(last).Seconds())),
+					slog.String("trace_id", pt))
+				continue
+			}
+			e.mu.Lock()
+			e.lastReloginAt = time.Now()
+			e.mu.Unlock()
+		}
+		e.setState(StateRecovering, pt, fmt.Sprintf("recovering (code=%s relogin=%t forced=%t)", res.Code, needRelogin, forcedRecover))
+		persistRuntime()
+		if sess != nil {
+			sess.close()
+			sess = nil
+		}
+		time.Sleep(500 * time.Millisecond)
+		newSess, recErr := e.startSession(runCtx, pt, dnsSrv.Addr(), needRelogin)
+		if recErr != nil {
+			e.recordError(recErr)
+			e.setState(StateDegraded, pt, recErr.Error())
+			e.logger.Error("engine", "recover_failed", "recovery failed",
+				slog.String("trace_id", pt), slog.String("err", recErr.Error()))
+			if strings.Contains(recErr.Error(), "CAPTCHA_REQUIRED") || strings.Contains(recErr.Error(), "CAS_AUTH_FAILED") {
+				return recErr
+			}
+			persistRuntime()
+			continue
+		}
+		sess = newSess
+		consecutiveFails = 0
+		time.Sleep(300 * time.Millisecond)
+		e.checkAndUpdate(pt, persistRuntime)
 	}
 }
 

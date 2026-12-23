@@ -75,6 +75,10 @@ type Server struct {
 }
 
 func StartServer(getStatus func() Info, onShutdown func()) (*Server, error) {
+	return StartServerWithRecover(getStatus, onShutdown, nil)
+}
+
+func StartServerWithRecover(getStatus func() Info, onShutdown func(), onRecover func()) (*Server, error) {
 	ln, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		return nil, err
@@ -102,6 +106,19 @@ func StartServer(getStatus func() Info, onShutdown func()) (*Server, error) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"ok":true}`))
 		go onShutdown()
+	})
+	mux.HandleFunc("/recover", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || !authOK(r) {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		if onRecover == nil {
+			http.Error(w, "recover unsupported", http.StatusNotImplemented)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+		go onRecover()
 	})
 	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 3 * time.Second}
 	go func() {
@@ -158,6 +175,24 @@ func RequestShutdown(info Info) error {
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("control shutdown HTTP %d", resp.StatusCode)
+	}
+	return nil
+}
+
+func RequestRecover(info Info) error {
+	req, err := http.NewRequest(http.MethodPost, "http://"+info.ControlAddr+"/recover", nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("X-Shtech-Token", info.Token)
+	client := &http.Client{Timeout: 5 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("control recover HTTP %d", resp.StatusCode)
 	}
 	return nil
 }

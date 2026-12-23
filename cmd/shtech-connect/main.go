@@ -402,22 +402,74 @@ func cmdStartWithLogPath(args []string) (int, string) {
 
 	eng := engine.New(cfg, logger, version)
 	if !*foreground {
-		// 1. If a healthy instance is already running, report and exit cleanly.
+		// 1. If an instance is already running, report accurately; if unhealthy, show the
+		// error and trigger immediate probe/recovery instead of misleadingly printing [OK].
 		if existing, rErr := runtime.ReadInfo(cfg.RuntimeFile()); rErr == nil {
 			if live, qErr := runtime.QueryStatus(existing); qErr == nil {
-				fmt.Printf("%s shtech-connect 已在后台运行（PID=%s 状态=%s 版本=%s）\n",
-					th.LevelTag("OK"), th.Bold(fmt.Sprint(live.PID)), th.StateText(live.State), th.Accent(live.Version))
-				fmt.Printf("  本地代理：HTTP %s | SOCKS5 %s\n", th.URL("http://"+live.HTTPBind), th.URL("socks5://"+live.SocksBind))
-				fmt.Printf("  管理命令：%s  |  %s\n", th.Cmd(cli+" status"), th.Cmd(cli+" stop"))
-				if hint := ui.CurrentPathHint(exePathHint, inPath); hint != "" {
-					fmt.Printf("  %s\n", th.Dim(hint))
+				if live.State == string(engine.StateHealthy) {
+					fmt.Printf("%s shtech-connect 已在后台运行（PID=%s 状态=%s 版本=%s）\n",
+						th.LevelTag("OK"), th.Bold(fmt.Sprint(live.PID)), th.StateText(live.State), th.Accent(live.Version))
+					fmt.Printf("  本地代理：HTTP %s | SOCKS5 %s\n", th.URL("http://"+live.HTTPBind), th.URL("socks5://"+live.SocksBind))
+					if live.PACURL != "" && (live.ProxyMode == config.ProxyModeAuto || live.ProxyMode == config.ProxyModePAC) {
+						fmt.Printf("  智能分流：%s\n", th.URL(live.PACURL))
+					}
+					fmt.Printf("  管理命令：%s  |  %s\n", th.Cmd(cli+" status"), th.Cmd(cli+" stop"))
+					if hint := ui.CurrentPathHint(exePathHint, inPath); hint != "" {
+						fmt.Printf("  %s\n", th.Dim(hint))
+					}
+					promptUpdate(0, true)
+					if !*noPause && pauseCheck() {
+						fmt.Fprint(os.Stderr, "\n按回车键关闭窗口...")
+						_, _ = bufio.NewReader(os.Stdin).ReadString('\n')
+					}
+					return 0, logPath
 				}
-				promptUpdate(0, true)
-				if !*noPause && pauseCheck() {
-					fmt.Fprint(os.Stderr, "\n按回车键关闭窗口...")
-					_, _ = bufio.NewReader(os.Stdin).ReadString('\n')
+
+				tag := "WARN"
+				if live.State == string(engine.StateFailed) {
+					tag = "ERR"
 				}
-				return 0, logPath
+				fmt.Printf("%s shtech-connect 已在后台运行，但当前状态异常（PID=%s 状态=%s 版本=%s）\n",
+					th.LevelTag(tag), th.Bold(fmt.Sprint(live.PID)), th.StateText(live.State), th.Accent(live.Version))
+				if live.LastError != "" {
+					fmt.Printf("  最近异常：%s\n", eth.Err(live.LastError))
+				}
+				if recent, lErr := obs.ReadEvents(logPath, obs.Query{MinLevel: "warn", Tail: 3}); lErr == nil && len(recent) > 0 {
+					fmt.Println(th.Key("  最近警告/错误："))
+					for _, ev := range recent {
+						fmt.Printf("    %s %s %s\n", th.Dim(ev.TS), th.LevelTag(ev.Level), ev.Msg)
+					}
+				}
+				if recErr := runtime.RequestRecover(existing); recErr == nil {
+					fmt.Println(th.Info("  正在触发立即重连与探测（最多等待 12s）..."))
+					recDeadline := time.Now().Add(12 * time.Second)
+					for time.Now().Before(recDeadline) {
+						time.Sleep(500 * time.Millisecond)
+						if updated, uErr := runtime.QueryStatus(existing); uErr == nil {
+							live = updated
+							if updated.State == string(engine.StateHealthy) {
+								break
+							}
+						}
+					}
+					if live.State == string(engine.StateHealthy) {
+						fmt.Printf("%s 已恢复健康（PID=%d，状态=%s）\n", th.LevelTag("OK"), live.PID, th.StateText(live.State))
+						fmt.Printf("  本地代理：HTTP %s | SOCKS5 %s\n", th.URL("http://"+live.HTTPBind), th.URL("socks5://"+live.SocksBind))
+						promptUpdate(0, true)
+						return 0, logPath
+					}
+				}
+				fmt.Fprintf(os.Stderr, "\n%s 隧道仍未恢复（状态=%s）。\n", eth.LevelTag("ERR"), live.State)
+				if live.LastError != "" {
+					fmt.Fprintf(os.Stderr, "  最新错误：%s\n", eth.Err(live.LastError))
+				}
+				fmt.Fprintf(os.Stderr, "  排查建议：确认本机网络可用后运行 %s 或 %s；如需彻底重启可先 %s。\n",
+					th.Cmd(cli+" doctor"), th.Cmd(cli+" logs --level warn --tail 20"), th.Cmd(cli+" stop"))
+				fmt.Fprintf(os.Stderr, "  日志文件：%s\n", th.Path(logPath))
+				if !*noPause {
+					waitExitIfStandalone(1, logPath)
+				}
+				return 1, logPath
 			}
 		}
 
