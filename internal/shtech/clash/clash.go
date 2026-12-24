@@ -11,7 +11,10 @@ import (
 	"github.com/mythologyli/zju-connect/internal/shtech/pac"
 )
 
-const generatedScriptHeader = "// 由 shtech-connect clash snippet 生成（Clash Verge Rev 全局扩展脚本）"
+const (
+	generatedScriptHeader = "// 由 shtech-connect clash snippet 生成（Clash Verge Rev 全局扩展脚本）"
+	legacyScriptHeader    = "// 由 shtech-connect 生成（Clash Verge Rev 全局扩展脚本）"
+)
 
 type Status struct {
 	Running          bool   `json:"running"`
@@ -231,7 +234,7 @@ func PatchOrCreateScript(existing string, targetOS, socksAddr string) (updated s
 	if strings.TrimSpace(existing) == "" {
 		return RenderScript(targetOS, socksAddr), true, "create", nil
 	}
-	if strings.Contains(existing, generatedScriptHeader) {
+	if strings.Contains(existing, generatedScriptHeader) || strings.Contains(existing, legacyScriptHeader) {
 		rendered := RenderScript(targetOS, socksAddr)
 		if strings.TrimSpace(existing) == strings.TrimSpace(rendered) {
 			return existing, false, "already_configured", nil
@@ -252,12 +255,12 @@ func PatchOrCreateScript(existing string, targetOS, socksAddr string) (updated s
 			if lineEnd >= 0 {
 				insertAt = idx + lineEnd + 1
 			}
-			line := fmt.Sprintf("%s%s, // Added by shtech-connect clash apply\n", indent, wantRule)
+			line := fmt.Sprintf("%s%s, // Added by shtech-connect\n", indent, wantRule)
 			return existing[:insertAt] + line + existing[insertAt:], true, "patch_legacy", nil
 		}
 	}
 
-	return "", false, "refused", fmt.Errorf("检测到现有自定义 Script.js 且不包含旧规则 zju-connect，为避免覆盖你的规则已停止自动修改；请运行 'shtech-connect clash snippet' 手动合并")
+	return "", false, "refused", fmt.Errorf("检测到现有自定义 Script.js 且不包含旧规则 zju-connect，为避免覆盖你的规则已停止自动修改")
 }
 
 // ExportRuleProvider renders a Clash/mihomo rule-provider YAML payload from the

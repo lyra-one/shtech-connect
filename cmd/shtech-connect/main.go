@@ -172,18 +172,98 @@ func printLiveDiagnostic(th ui.Theme, live runtime.Info, res probe.DualResult, s
 	fmt.Printf("  日志文件：%s\n", th.Path(logPath))
 }
 
-func printBrowserRoutingWarning(th ui.Theme, cli string, mode config.ProxyMode, sp sysproxy.State, cs clash.Status) {
+func handleBrowserRoutingAndClash(th, eth ui.Theme, cfg config.Config, cli string, mode config.ProxyMode, sp sysproxy.State, cs clash.Status, interactive bool, logger *obs.Logger) bool {
 	if mode == config.ProxyModeAuto && cs.Running && !cs.SplitRulesOK() {
-		fmt.Printf("\n%s 检测到 Clash 正在运行，已跳过修改系统代理，但 Clash 缺少分流规则（浏览器不会自动走 VPN）！\n", th.LevelTag("WARN"))
-		fmt.Printf("  1. 让 Clash 自动分流：运行 %s 并在 Clash Verge Rev 中重启/刷新\n", th.Cmd(cli+" clash apply"))
-		fmt.Printf("  2. 改由浏览器 PAC 分流：先 %s，再运行 %s\n", th.Cmd(cli+" stop"), th.Cmd(cli+" start --proxy pac"))
-		return
+		candidates := clash.ScriptCandidates()
+		if len(candidates) == 0 {
+			suggestedPath := filepath.Join(cfg.StateDir, "clash-script.suggested.js")
+			_ = os.WriteFile(suggestedPath, []byte(clash.RenderScript("", cfg.SocksBind)), 0o644)
+			fmt.Printf("\n%s 检测到 Clash 正在运行但缺少校园网/科研期刊分流规则，且未定位到 Clash Verge Rev profiles 目录。\n", th.LevelTag("WARN"))
+			fmt.Printf("  已生成完整分流脚本至 %s，请导入 Clash 后刷新；或改用 %s。\n", th.Path(suggestedPath), th.Cmd(cli+" start --proxy pac"))
+			return true
+		}
+		targetPath := candidates[0]
+		for _, p := range candidates {
+			if _, err := os.Stat(p); err == nil {
+				targetPath = p
+				break
+			}
+		}
+		existingBytes, readErr := os.ReadFile(targetPath)
+		existing := ""
+		if readErr == nil {
+			existing = string(existingBytes)
+		} else if !os.IsNotExist(readErr) {
+			fmt.Fprintf(os.Stderr, "\n%s 读取 Clash Script.js 失败（%s）：%v\n", eth.LevelTag("WARN"), targetPath, readErr)
+			return true
+		}
+		updated, changed, action, patchErr := clash.PatchOrCreateScript(existing, "", cfg.SocksBind)
+		if patchErr != nil {
+			suggestedPath := filepath.Join(cfg.StateDir, "clash-script.suggested.js")
+			_ = os.WriteFile(suggestedPath, []byte(clash.RenderScript("", cfg.SocksBind)), 0o644)
+			fmt.Printf("\n%s 检测到你有自定义 Script.js，为避免覆盖未自动修改。\n", th.LevelTag("WARN"))
+			fmt.Printf("  已将完整分流片段写入 %s，合并到 %s 后刷新 Clash Verge Rev 即可；或改用 %s。\n",
+				th.Path(suggestedPath), th.Path(targetPath), th.Cmd(cli+" start --proxy pac"))
+			return true
+		}
+		if !changed {
+			fmt.Printf("\n%s Clash 的 Script.js 已包含分流规则，但尚未生效到 clash-verge.yaml。\n", th.LevelTag("WARN"))
+			fmt.Printf("  请在 Clash Verge Rev 中点击刷新/重启使规则生效；若不用 Clash 接管可改用 %s。\n", th.Cmd(cli+" start --proxy pac"))
+			return true
+		}
+		if !interactive {
+			fmt.Printf("\n%s 检测到 Clash 正在运行但缺少校园网/科研期刊分流规则（浏览器不会自动走 VPN）。\n", th.LevelTag("WARN"))
+			fmt.Printf("  请在终端直接运行 %s 一键备份并写入 Script.js，或改用 %s。\n", th.Cmd(cli), th.Cmd(cli+" start --proxy pac"))
+			return true
+		}
+		desc := "创建"
+		if action == "upgrade_generated" {
+			desc = "备份并升级（补齐 10.19.0.0/16 与科研期刊规则）"
+		} else if action == "patch_legacy" {
+			desc = "备份并补齐"
+		}
+		fmt.Printf("\n%s 检测到 Clash 正在运行且缺少校园网/科研期刊分流规则（浏览器不会自动走 VPN）。\n", th.LevelTag("WARN"))
+		fmt.Printf("  是否立即%s %s？[Y/n]：", desc, th.Path(targetPath))
+		ans, _ := bufio.NewReader(os.Stdin).ReadString('\n')
+		ans = strings.ToLower(strings.TrimSpace(ans))
+		if ans != "" && ans != "y" && ans != "yes" {
+			fmt.Printf("  %s\n", th.Dim(fmt.Sprintf("已跳过；随时再运行 %s 即可重新配置，或改用 %s start --proxy pac。", cli, cli)))
+			return true
+		}
+		if err := os.MkdirAll(filepath.Dir(targetPath), 0o755); err != nil {
+			fmt.Fprintf(os.Stderr, "%s 创建目录失败：%v\n", eth.LevelTag("ERR"), err)
+			return true
+		}
+		backupPath := ""
+		if existing != "" {
+			backupPath = fmt.Sprintf("%s.bak-%s", targetPath, time.Now().Format("20060102-150405"))
+			if err := os.WriteFile(backupPath, existingBytes, 0o644); err != nil {
+				fmt.Fprintf(os.Stderr, "%s 备份 %s 失败：%v\n", eth.LevelTag("ERR"), backupPath, err)
+				return true
+			}
+		}
+		if err := os.WriteFile(targetPath, []byte(updated), 0o644); err != nil {
+			fmt.Fprintf(os.Stderr, "%s 写入 %s 失败：%v\n", eth.LevelTag("ERR"), targetPath, err)
+			return true
+		}
+		if logger != nil {
+			logger.Info("clash", "script_applied",
+				fmt.Sprintf("已通过 shtech-connect 更新 Script.js（action=%s path=%s backup=%s）", action, targetPath, backupPath))
+		}
+		fmt.Printf("  %s 已写入 %s（操作：%s）\n", th.LevelTag("OK"), th.Path(targetPath), action)
+		if backupPath != "" {
+			fmt.Printf("  原文件备份：%s\n", th.Path(backupPath))
+		}
+		fmt.Println("  下一步：请在 Clash Verge Rev 中重启或刷新订阅，分流规则即刻生效。")
+		return true
 	}
 	if (mode == config.ProxyModeAuto || mode == config.ProxyModePAC) && !cs.Running && sp.AutoConfigURL == "" && !sp.Enabled {
 		fmt.Printf("\n%s 系统 PAC 代理未生效，浏览器当前不会走 shtech-connect！\n", th.LevelTag("WARN"))
 		fmt.Printf("  排查：运行 %s 或显式尝试 %s / %s\n",
 			th.Cmd(cli+" logs --component proxy --tail 10"), th.Cmd(cli+" start --proxy pac"), th.Cmd(cli+" start --proxy global"))
+		return true
 	}
+	return false
 }
 
 func run(args []string) int {
@@ -216,8 +296,6 @@ func runWithLogPath(args []string) (int, string) {
 		return cmdTrust(args), ""
 	case "autostart":
 		return cmdAutostart(args), ""
-	case "clash":
-		return cmdClash(args), ""
 	case "export-clash-rules":
 		return cmdExportClashRules(args), ""
 	case "pac":
@@ -270,7 +348,6 @@ func printUsage() {
 		{"logout [--state-dir DIR]", "清除系统凭据库中保存的账号密码"},
 		{"trust status|bind|unbind [--state-dir DIR]", "查看授信设备状态，或绑定/解绑当前设备（减少短信验证）"},
 		{"autostart on|off|status [--proxy auto|pac|global|off]", "管理开机登录自启（免管理员权限）"},
-		{"clash status|snippet|apply [--os darwin|windows|linux] [--dry-run]", "检测 Clash 规则、输出或安全写入 Script.js"},
 		{"export-clash-rules [--include-academic] [--output FILE] [--state-dir DIR]", "导出服务端域名清单（可选附带内置科研期刊）为 Clash rule-provider YAML"},
 		{"install", "安装至用户目录（免管理员）并安全加入用户 PATH（Windows 新开 PowerShell 生效）"},
 		{"uninstall", "从用户 PATH 移除并删除已安装的可执行文件"},
@@ -484,7 +561,7 @@ func cmdStartWithLogPath(args []string) (int, string) {
 						fmt.Printf("  PAC 地址：%s\n", th.URL(live.PACURL))
 					}
 					fmt.Printf("  管理命令：再运行 %s 可复诊  |  %s\n", th.Cmd(cli), th.Cmd(cli+" stop"))
-					printBrowserRoutingWarning(th, cli, live.ProxyMode, sp, cs)
+					_ = handleBrowserRoutingAndClash(th, eth, cfg, cli, live.ProxyMode, sp, cs, !*noPause && term.IsTerminal(int(os.Stdin.Fd())), logger)
 					if hint := ui.CurrentPathHint(exePathHint, inPath); hint != "" {
 						fmt.Printf("  %s\n", th.Dim(hint))
 					}
@@ -654,7 +731,7 @@ func cmdStartWithLogPath(args []string) (int, string) {
 			th.Cmd(cli+" logs --level warn"), th.Cmd(cli+" stop"))
 		spNow, _ := sysproxy.Current()
 		csNow := clash.Inspect(filepath.Base(exePath))
-		printBrowserRoutingWarning(th, cli, readyInfo.ProxyMode, spNow, csNow)
+		needPause := handleBrowserRoutingAndClash(th, eth, cfg, cli, readyInfo.ProxyMode, spNow, csNow, !*noPause && term.IsTerminal(int(os.Stdin.Fd())), logger)
 		if hint := ui.CurrentPathHint(exePathHint, inPath); hint != "" {
 			fmt.Printf("  %s\n", th.Dim(hint))
 		}
@@ -662,6 +739,10 @@ func cmdStartWithLogPath(args []string) (int, string) {
 		fmt.Println(th.Dim("  现在可以安全关闭本窗口，VPN 将继续在后台运行。"))
 		fmt.Println(th.Rule())
 		promptUpdate(0, true)
+		if needPause && !*noPause && pauseCheck() {
+			fmt.Fprint(os.Stderr, "\n按回车键关闭窗口...")
+			_, _ = bufio.NewReader(os.Stdin).ReadString('\n')
+		}
 		return 0, logPath
 	}
 
@@ -906,7 +987,7 @@ func cmdDoctor(args []string) int {
 	exe, _ := os.Executable()
 	cs := clash.Inspect(filepath.Base(exe))
 	if cs.Running && !cs.SplitRulesOK() {
-		report("WARN", "Clash 规则", fmt.Sprintf("%s（修复：%s clash apply 或 %s clash snippet）", cs.Summary, cli, cli))
+		report("WARN", "Clash 规则", fmt.Sprintf("%s（直接运行 %s 即可自动备份并补齐 Script.js）", cs.Summary, cli))
 	} else {
 		report("PASS", "Clash 规则", cs.Summary)
 	}
@@ -1217,113 +1298,6 @@ func cmdAutostart(args []string) int {
 		return 0
 	default:
 		fmt.Fprintf(os.Stderr, "未知 autostart 操作 %q（可选：on / off / status）\n", action)
-		return 2
-	}
-}
-
-func cmdClash(args []string) int {
-	action := "status"
-	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
-		action = args[0]
-		args = args[1:]
-	}
-	fs := flag.NewFlagSet("clash", flag.ContinueOnError)
-	targetOS := fs.String("os", "", "生成规则目标系统：darwin / windows / linux（默认当前系统）")
-	dryRun := fs.Bool("dry-run", false, "仅预览将进行的变更，不写入文件")
-	stateDir := fs.String("state-dir", "", "覆盖状态目录路径")
-	if err := fs.Parse(args); err != nil {
-		return 2
-	}
-	cfg, err := config.Load(*stateDir)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "[ERR] 读取配置失败：%v\n", err)
-		return 1
-	}
-	exe, _ := os.Executable()
-
-	switch action {
-	case "status":
-		cs := clash.Inspect(filepath.Base(exe))
-		fmt.Printf("Clash 状态    ：%s\n", cs.Summary)
-		if cs.ConfigPath != "" {
-			fmt.Printf("  生效配置    ：%s\n", cs.ConfigPath)
-		}
-		fmt.Printf("  PROCESS-NAME：%v | ids=%v | vpn=%v | 59.78.171.0/24=%v | 校园分流=%v | 科研期刊=%v\n",
-			cs.HasProcessDir, cs.HasIDSRule, cs.HasVPNRule, cs.HasAuthCIDR, cs.HasCampusSplit, cs.HasAcademicSplit)
-		if cs.Running && !cs.SplitRulesOK() {
-			fmt.Println("修复建议      ：运行 'shtech-connect clash apply'（安全备份后自动补齐直连+校园+科研期刊规则），或 'shtech-connect clash snippet' 手动粘贴。")
-			return 1
-		}
-		return 0
-	case "snippet":
-		fmt.Print(clash.RenderScript(*targetOS, cfg.SocksBind))
-		return 0
-	case "apply":
-		candidates := clash.ScriptCandidates()
-		if len(candidates) == 0 {
-			fmt.Fprintln(os.Stderr, "[ERR] 无法定位 Clash Verge Rev profiles 目录；请运行 'shtech-connect clash snippet' 手动配置。")
-			return 1
-		}
-		targetPath := candidates[0]
-		for _, p := range candidates {
-			if _, err := os.Stat(p); err == nil {
-				targetPath = p
-				break
-			}
-		}
-		existingBytes, err := os.ReadFile(targetPath)
-		existing := ""
-		if err == nil {
-			existing = string(existingBytes)
-		} else if !os.IsNotExist(err) {
-			fmt.Fprintf(os.Stderr, "[ERR] 读取 %s 失败：%v\n", targetPath, err)
-			return 1
-		}
-		updated, changed, mode, err := clash.PatchOrCreateScript(existing, *targetOS, cfg.SocksBind)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "[ERR] %v\n", err)
-			return 1
-		}
-		if !changed {
-			fmt.Printf("无需修改：%s 已包含 shtech-connect 的 DIRECT 规则。\n", targetPath)
-			return 0
-		}
-		if *dryRun {
-			fmt.Printf("[dry-run] 目标文件：%s（操作：%s）\n", targetPath, mode)
-			fmt.Println("--- 拟写入内容 ---")
-			fmt.Print(updated)
-			return 0
-		}
-		if err := os.MkdirAll(filepath.Dir(targetPath), 0o755); err != nil {
-			fmt.Fprintf(os.Stderr, "[ERR] 创建目录失败：%v\n", err)
-			return 1
-		}
-		backupPath := ""
-		if existing != "" {
-			backupPath = fmt.Sprintf("%s.bak-%s", targetPath, time.Now().Format("20060102-150405"))
-			if err := os.WriteFile(backupPath, existingBytes, 0o644); err != nil {
-				fmt.Fprintf(os.Stderr, "[ERR] 备份 %s 失败：%v\n", backupPath, err)
-				return 1
-			}
-		}
-		if err := os.WriteFile(targetPath, []byte(updated), 0o644); err != nil {
-			fmt.Fprintf(os.Stderr, "[ERR] 写入 %s 失败：%v\n", targetPath, err)
-			return 1
-		}
-		logger, lerr := obs.New(cfg.EventsLogFile(), nil, false)
-		if lerr == nil {
-			logger.Info("clash", "script_applied",
-				fmt.Sprintf("已通过 clash apply 更新 Script.js（action=%s path=%s backup=%s）", mode, targetPath, backupPath))
-			_ = logger.Close()
-		}
-		fmt.Printf("已更新：%s（操作：%s）\n", targetPath, mode)
-		if backupPath != "" {
-			fmt.Printf("原文件备份：%s\n", backupPath)
-		}
-		fmt.Println("下一步：请在 Clash Verge Rev 中重启或刷新订阅，使规则生效到 clash-verge.yaml。")
-		return 0
-	default:
-		fmt.Fprintf(os.Stderr, "未知 clash 操作 %q（可选：status / snippet / apply）\n", action)
 		return 2
 	}
 }

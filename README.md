@@ -159,29 +159,13 @@ shtech-connect stop
 
 - `shtech-connect` 进程、`ids.shanghaitech.edu.cn`、`vpn.shanghaitech.edu.cn` 及对应网关网段必须走 `DIRECT`，且认证域名需排除 `fake-ip`，避免握手回环或登录死锁。
 - 浏览器发起的校内请求由 Clash 接管，需通过规则转发至本地 `127.0.0.1:11080`（SOCKS5）。
-- 为避免越界修改其他软件配置，`shtech-connect` 不会在启动时静默改写 Clash 配置，而是提供显式辅助子命令：
+- **所有配置都在 `shtech-connect` 内完成，无需额外子命令**：
+  - 启动或重跑 `shtech-connect` 时，若检测到 Clash 正在运行且缺少 `DIRECT`、校园网（`shanghaitech.edu.cn`、`10.13/10.15/10.19.0.0/16`）或内置 121 条科研期刊分流规则，会直接提示 `[Y/n]` 自动备份并写入/升级 Clash Verge Rev 的 `Script.js`。
+  - 检测到其他自定义 `Script.js` 时拒绝覆盖，自动把完整分流脚本保存到状态目录的 `clash-script.suggested.js` 供手动合并。
+  - 所有变更写入 `events.jsonl` 审计；完成后在 Clash Verge Rev 中刷新或重启使规则生效。
+  - 如不想让 Clash 接管校园网流量，可在启动时显式指定 `shtech-connect start --proxy pac`。
 
-```sh
-# 检查 Clash 运行状态与必需的 DIRECT 规则
-shtech-connect clash status
-
-# 预览或安全应用 Clash Verge Rev 的全局扩展脚本（Script.js）
-shtech-connect clash apply --dry-run
-shtech-connect clash apply
-
-# 输出适用于当前或指定系统的完整 Script.js 片段
-shtech-connect clash snippet --os darwin
-shtech-connect clash snippet --os windows
-```
-
-`clash apply` 的行为约定：
-
-- 目标 `Script.js` 不存在时创建最小可用脚本。
-- 检测到旧版 `PROCESS-NAME,zju-connect,DIRECT` 规则时，先生成带时间戳的备份文件，再安全追加 `PROCESS-NAME,shtech-connect,DIRECT`。
-- 检测到其他自定义脚本时拒绝覆盖，并提示通过 `clash snippet` 手动合并。
-- 所有变更写入 `events.jsonl` 审计；完成后需在 Clash Verge Rev 中刷新或重启使规则生效。
-
-> **关于学术资源规则导出**：服务端下发的 aTrust 清单同时包含域名条目与 IP 段条目，其中多数科研期刊站点通过 IP 段匹配。`export-clash-rules` 仅导出显式域名条目（生成 Clash `rule-provider` YAML），不能单独代表全部数据库资源；在有 Clash 的环境中，可结合代理规则、浏览器分流扩展或按需使用 `--proxy global`。
+> **关于学术资源规则导出**：服务端下发的 aTrust 清单同时包含域名条目与 IP 段条目，其中多数科研期刊站点通过 IP 段匹配。`export-clash-rules` 默认仅导出具体域名条目（可选加 `--include-academic` 附带内置科研期刊域名，生成 Clash `rule-provider` YAML）。
 
 ### 系统代理策略（`--proxy`）
 
@@ -206,7 +190,6 @@ shtech-connect clash snippet --os windows
 | `shtech-connect logout [--state-dir DIR]` | 删除已保存的系统凭据 |
 | `shtech-connect trust status\|bind\|unbind [--state-dir DIR]` | 查看授信设备状态，或绑定/解绑当前设备（减少后续重登时的短信验证） |
 | `shtech-connect autostart on\|off\|status [--proxy auto\|pac\|global\|off]` | 管理当前用户登录自启（macOS LaunchAgent / Windows `HKCU\...\Run`） |
-| `shtech-connect clash status\|snippet\|apply [--os darwin\|windows\|linux] [--dry-run]` | 检查、生成或安全更新 Clash Verge Rev 的 `Script.js` |
 | `shtech-connect export-clash-rules [--include-academic] [--output FILE] [--state-dir DIR]` | 将服务端具体域名清单（自动过滤泛顶级域；可选附带内置科研期刊）导出为 Clash `rule-provider` YAML |
 | `shtech-connect install` | 复制自身到用户目录（Windows `%LOCALAPPDATA%\Programs\shtech-connect` / Unix `~/.local/bin`）并安全加入用户 `PATH`（免管理员，新开窗口生效） |
 | `shtech-connect uninstall` | 从用户 `PATH` 移除并删除已安装的可执行文件 |
