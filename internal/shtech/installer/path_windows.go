@@ -65,6 +65,20 @@ func broadcastEnvironmentChange() {
 	)
 }
 
+func isDirInUserPathOS(dir string) bool {
+	k, err := registry.OpenKey(registry.CURRENT_USER, "Environment", registry.QUERY_VALUE)
+	if err != nil {
+		return false
+	}
+	defer k.Close()
+	raw, _, err := k.GetStringValue("Path")
+	if err != nil {
+		return false
+	}
+	_, changed := MergeWindowsPath(raw, dir)
+	return !changed
+}
+
 func addDirToUserPathOS(dir string) (bool, string, error) {
 	k, _, err := registry.CreateKey(registry.CURRENT_USER, "Environment", registry.QUERY_VALUE|registry.SET_VALUE)
 	if err != nil {

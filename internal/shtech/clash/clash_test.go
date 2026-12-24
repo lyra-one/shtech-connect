@@ -46,12 +46,39 @@ func TestInspectContentStrictProcessName(t *testing.T) {
 
 func TestRenderScriptTargetsOS(t *testing.T) {
 	mac := RenderScript("darwin", "127.0.0.1:11080")
-	if !strings.Contains(mac, `"PROCESS-NAME,shtech-connect,DIRECT"`) || !strings.Contains(mac, `"dhcp://en0"`) {
-		t.Fatalf("unexpected darwin script:\n%s", mac)
+	for _, want := range []string{
+		`"PROCESS-NAME,shtech-connect,DIRECT"`,
+		`"dhcp://en0"`,
+		`"IP-CIDR,10.19.0.0/16,ZJU,no-resolve"`,
+		`"DOMAIN-SUFFIX,ieee.org,ZJU"`,
+		`"DOMAIN-SUFFIX,nature.com,ZJU"`,
+		`"DOMAIN-SUFFIX,cnki.net,ZJU"`,
+	} {
+		if !strings.Contains(mac, want) {
+			t.Fatalf("expected %s in darwin script", want)
+		}
 	}
 	win := RenderScript("windows", "127.0.0.1:11080")
 	if !strings.Contains(win, `"PROCESS-NAME,shtech-connect.exe,DIRECT"`) || !strings.Contains(win, `"dhcp://system"`) {
 		t.Fatalf("unexpected windows script:\n%s", win)
+	}
+}
+
+func TestInspectContentDetectsMissingSplitRules(t *testing.T) {
+	directOnly := strings.Join([]string{
+		"- PROCESS-NAME,shtech-connect.exe,DIRECT",
+		"- DOMAIN,ids.shanghaitech.edu.cn,DIRECT",
+		"- DOMAIN,vpn.shanghaitech.edu.cn,DIRECT",
+		"- IP-CIDR,59.78.171.0/24,DIRECT,no-resolve",
+	}, "\n")
+	st := InspectContent("shtech-connect.exe", directOnly, `C:\clash-verge.yaml`, true)
+	if !st.DirectRulesOK() || st.SplitRulesOK() {
+		t.Fatalf("expected DirectRulesOK=true and SplitRulesOK=false, got %+v", st)
+	}
+	full := RenderScript("windows", "127.0.0.1:11080")
+	stFull := InspectContent("shtech-connect.exe", full, `C:\clash-verge.yaml`, true)
+	if !stFull.SplitRulesOK() {
+		t.Fatalf("expected rendered script to pass SplitRulesOK, got %+v", stFull)
 	}
 }
 
@@ -64,6 +91,12 @@ func TestPatchOrCreateScriptSafety(t *testing.T) {
 	_, changed, action, err = PatchOrCreateScript(created, "darwin", "127.0.0.1:11080")
 	if err != nil || changed || action != "already_configured" {
 		t.Fatalf("idempotent check failed: changed=%v action=%q err=%v", changed, action, err)
+	}
+
+	oldGenerated := generatedScriptHeader + "\nfunction main(config) {\n  return config;\n}\n"
+	upgraded, changed, action, err := PatchOrCreateScript(oldGenerated, "windows", "127.0.0.1:11080")
+	if err != nil || !changed || action != "upgrade_generated" || !strings.Contains(upgraded, `"DOMAIN-SUFFIX,ieee.org,ZJU"`) {
+		t.Fatalf("upgrade generated failed: changed=%v action=%q err=%v", changed, action, err)
 	}
 
 	legacy := "function main(config) {\n  config.rules = [\n    \"PROCESS-NAME,zju-connect,DIRECT\",\n    ...config.rules\n  ];\n  return config;\n}\n"

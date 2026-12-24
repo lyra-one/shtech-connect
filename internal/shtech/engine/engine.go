@@ -412,8 +412,8 @@ func (e *Engine) applyProxyPolicy(traceID string) {
 			}
 			e.logger.Info("proxy", "skip_clash_running", fmt.Sprintf("Clash detected (%s); leaving system proxy untouched", cs.Summary),
 				slog.String("trace_id", traceID))
-			if !cs.HasAuthCIDR || !cs.HasVPNRule || !cs.HasIDSRule {
-				e.logger.Warn("clash", "missing_direct_rules", fmt.Sprintf("Clash config missing recommended DIRECT rules: %s", cs.Summary),
+			if !cs.SplitRulesOK() {
+				e.logger.Warn("clash", "missing_split_rules", fmt.Sprintf("Clash config missing recommended DIRECT/split rules: %s", cs.Summary),
 					slog.String("trace_id", traceID), slog.String("config_path", cs.ConfigPath))
 			}
 			return

@@ -165,11 +165,25 @@ func printLiveDiagnostic(th ui.Theme, live runtime.Info, res probe.DualResult, s
 		fmt.Printf("  虚拟 IP ：%s | 节点：%s\n", th.Info(live.VirtualIP), th.URL(nodeText))
 	}
 	clashText := cs.Summary
-	if cs.Running && (!cs.HasProcessDir || !cs.HasAuthCIDR || !cs.HasVPNRule || !cs.HasIDSRule) {
+	if cs.Running && !cs.SplitRulesOK() {
 		clashText = th.Warn(cs.Summary)
 	}
 	fmt.Printf("  Clash   ：%s\n", clashText)
 	fmt.Printf("  日志文件：%s\n", th.Path(logPath))
+}
+
+func printBrowserRoutingWarning(th ui.Theme, cli string, mode config.ProxyMode, sp sysproxy.State, cs clash.Status) {
+	if mode == config.ProxyModeAuto && cs.Running && !cs.SplitRulesOK() {
+		fmt.Printf("\n%s 检测到 Clash 正在运行，已跳过修改系统代理，但 Clash 缺少分流规则（浏览器不会自动走 VPN）！\n", th.LevelTag("WARN"))
+		fmt.Printf("  1. 让 Clash 自动分流：运行 %s 并在 Clash Verge Rev 中重启/刷新\n", th.Cmd(cli+" clash apply"))
+		fmt.Printf("  2. 改由浏览器 PAC 分流：先 %s，再运行 %s\n", th.Cmd(cli+" stop"), th.Cmd(cli+" start --proxy pac"))
+		return
+	}
+	if (mode == config.ProxyModeAuto || mode == config.ProxyModePAC) && !cs.Running && sp.AutoConfigURL == "" && !sp.Enabled {
+		fmt.Printf("\n%s 系统 PAC 代理未生效，浏览器当前不会走 shtech-connect！\n", th.LevelTag("WARN"))
+		fmt.Printf("  排查：运行 %s 或显式尝试 %s / %s\n",
+			th.Cmd(cli+" logs --component proxy --tail 10"), th.Cmd(cli+" start --proxy pac"), th.Cmd(cli+" start --proxy global"))
+	}
 }
 
 func run(args []string) int {
@@ -470,6 +484,7 @@ func cmdStartWithLogPath(args []string) (int, string) {
 						fmt.Printf("  PAC 地址：%s\n", th.URL(live.PACURL))
 					}
 					fmt.Printf("  管理命令：再运行 %s 可复诊  |  %s\n", th.Cmd(cli), th.Cmd(cli+" stop"))
+					printBrowserRoutingWarning(th, cli, live.ProxyMode, sp, cs)
 					if hint := ui.CurrentPathHint(exePathHint, inPath); hint != "" {
 						fmt.Printf("  %s\n", th.Dim(hint))
 					}
@@ -637,6 +652,9 @@ func cmdStartWithLogPath(args []string) (int, string) {
 		fmt.Printf("  常用命令：再运行 %s 实时诊断  |  %s  |  %s  |  %s\n",
 			th.Cmd(cli), th.Cmd(cli+" doctor"),
 			th.Cmd(cli+" logs --level warn"), th.Cmd(cli+" stop"))
+		spNow, _ := sysproxy.Current()
+		csNow := clash.Inspect(filepath.Base(exePath))
+		printBrowserRoutingWarning(th, cli, readyInfo.ProxyMode, spNow, csNow)
 		if hint := ui.CurrentPathHint(exePathHint, inPath); hint != "" {
 			fmt.Printf("  %s\n", th.Dim(hint))
 		}
@@ -887,7 +905,7 @@ func cmdDoctor(args []string) int {
 
 	exe, _ := os.Executable()
 	cs := clash.Inspect(filepath.Base(exe))
-	if cs.Running && (!cs.HasProcessDir || !cs.HasAuthCIDR || !cs.HasVPNRule || !cs.HasIDSRule) {
+	if cs.Running && !cs.SplitRulesOK() {
 		report("WARN", "Clash 规则", fmt.Sprintf("%s（修复：%s clash apply 或 %s clash snippet）", cs.Summary, cli, cli))
 	} else {
 		report("PASS", "Clash 规则", cs.Summary)
@@ -1230,10 +1248,10 @@ func cmdClash(args []string) int {
 		if cs.ConfigPath != "" {
 			fmt.Printf("  生效配置    ：%s\n", cs.ConfigPath)
 		}
-		fmt.Printf("  PROCESS-NAME：%v | ids=%v | vpn=%v | 59.78.171.0/24=%v\n",
-			cs.HasProcessDir, cs.HasIDSRule, cs.HasVPNRule, cs.HasAuthCIDR)
-		if cs.Running && (!cs.HasProcessDir || !cs.HasAuthCIDR || !cs.HasVPNRule || !cs.HasIDSRule) {
-			fmt.Println("修复建议      ：运行 'shtech-connect clash apply'（安全备份后自动补齐），或 'shtech-connect clash snippet' 手动粘贴。")
+		fmt.Printf("  PROCESS-NAME：%v | ids=%v | vpn=%v | 59.78.171.0/24=%v | 校园分流=%v | 科研期刊=%v\n",
+			cs.HasProcessDir, cs.HasIDSRule, cs.HasVPNRule, cs.HasAuthCIDR, cs.HasCampusSplit, cs.HasAcademicSplit)
+		if cs.Running && !cs.SplitRulesOK() {
+			fmt.Println("修复建议      ：运行 'shtech-connect clash apply'（安全备份后自动补齐直连+校园+科研期刊规则），或 'shtech-connect clash snippet' 手动粘贴。")
 			return 1
 		}
 		return 0
@@ -1461,6 +1479,7 @@ func maybePromptInstall(cfg config.Config, cli, exePath string, inPath, noPause 
 		fmt.Fprintf(os.Stderr, "%s 自动安装失败（不影响本次连接）：%s\n", eth.LevelTag("WARN"), eth.Err(iErr.Error()))
 		return ""
 	}
+	_ = installer.MarkInstalled(cfg.StateDir, res.Executable)
 	fmt.Printf("%s 已安装至 %s\n", th.LevelTag("OK"), th.Path(res.Executable))
 	if res.Note != "" {
 		fmt.Printf("  %s\n", th.Accent(res.Note))
@@ -1485,6 +1504,9 @@ func cmdInstall(args []string) int {
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "%s 安装失败：%s\n", eth.LevelTag("ERR"), eth.Err(err.Error()))
 		return 1
+	}
+	if cfg, cErr := config.Load(""); cErr == nil {
+		_ = installer.MarkInstalled(cfg.StateDir, res.Executable)
 	}
 	fmt.Print(th.Banner(version, "安装至当前用户目录"))
 	if res.AlreadyInstalled {

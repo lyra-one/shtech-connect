@@ -18,10 +18,13 @@ const (
 	unixBlockEnd   = "# <<< shtech-connect <<<"
 )
 
-// PromptState records whether the user declined the first-run install prompt.
+// PromptState records whether the user declined or already completed the first-run install prompt.
 type PromptState struct {
-	Declined   bool   `json:"declined"`
-	DeclinedAt string `json:"declined_at,omitempty"`
+	Declined      bool   `json:"declined,omitempty"`
+	DeclinedAt    string `json:"declined_at,omitempty"`
+	Installed     bool   `json:"installed,omitempty"`
+	InstalledPath string `json:"installed_path,omitempty"`
+	InstalledAt   string `json:"installed_at,omitempty"`
 }
 
 // Result reports the outcome of Install or Uninstall.
@@ -38,34 +41,53 @@ func PromptStateFile(stateDir string) string {
 	return filepath.Join(stateDir, "install-prompt.json")
 }
 
-func HasDeclinedPrompt(stateDir string) bool {
+func readPromptState(stateDir string) PromptState {
 	if stateDir == "" {
-		return false
+		return PromptState{}
 	}
 	raw, err := os.ReadFile(PromptStateFile(stateDir))
 	if err != nil {
-		return false
+		return PromptState{}
 	}
 	var st PromptState
 	if err := json.Unmarshal(raw, &st); err != nil {
-		return false
+		return PromptState{}
 	}
-	return st.Declined
+	return st
 }
 
-func MarkDeclined(stateDir string) error {
+func writePromptState(stateDir string, st PromptState) error {
 	if stateDir == "" {
 		return nil
-	}
-	st := PromptState{
-		Declined:   true,
-		DeclinedAt: time.Now().Format(time.RFC3339),
 	}
 	raw, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {
 		return err
 	}
 	return config.WriteFileAtomic(PromptStateFile(stateDir), raw, 0o600)
+}
+
+func HasDeclinedPrompt(stateDir string) bool {
+	return readPromptState(stateDir).Declined
+}
+
+func HasInstalledPrompt(stateDir string) bool {
+	return readPromptState(stateDir).Installed
+}
+
+func MarkDeclined(stateDir string) error {
+	st := readPromptState(stateDir)
+	st.Declined = true
+	st.DeclinedAt = time.Now().Format(time.RFC3339)
+	return writePromptState(stateDir, st)
+}
+
+func MarkInstalled(stateDir, installedPath string) error {
+	st := readPromptState(stateDir)
+	st.Installed = true
+	st.InstalledPath = installedPath
+	st.InstalledAt = time.Now().Format(time.RFC3339)
+	return writePromptState(stateDir, st)
 }
 
 func DefaultInstallDir() (string, error) {
@@ -143,8 +165,14 @@ func samePath(goos, a, b string) bool {
 }
 
 // ShouldOfferPrompt decides whether to display the one-time interactive
-// install/PATH prompt on startup.
+// install/PATH prompt on startup. It checks both install-prompt.json and the
+// live user PATH store (e.g. HKCU\Environment\Path on Windows) so double-clicking
+// a downloaded copy after installing never prompts repeatedly.
 func ShouldOfferPrompt(stateDir string, inPath bool, exePath string) bool {
+	return shouldOfferPromptWithCheck(stateDir, inPath, exePath, isDirInUserPathOS)
+}
+
+func shouldOfferPromptWithCheck(stateDir string, inPath bool, exePath string, dirInUserPath func(string) bool) bool {
 	if inPath || exePath == "" || HasDeclinedPrompt(stateDir) {
 		return false
 	}
@@ -152,7 +180,16 @@ func ShouldOfferPrompt(stateDir string, inPath bool, exePath string) bool {
 		return false
 	}
 	if dir, err := DefaultInstallDir(); err == nil {
-		if samePath(runtime.GOOS, exePath, TargetExecutable(dir, runtime.GOOS)) {
+		target := TargetExecutable(dir, runtime.GOOS)
+		if samePath(runtime.GOOS, exePath, target) {
+			return false
+		}
+		_, targetErr := os.Stat(target)
+		targetExists := targetErr == nil
+		if dirInUserPath != nil && dirInUserPath(dir) && targetExists {
+			return false
+		}
+		if HasInstalledPrompt(stateDir) && targetExists {
 			return false
 		}
 	}

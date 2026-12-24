@@ -42,6 +42,26 @@ func preferredUnixProfile() (string, error) {
 	}
 }
 
+func isDirInUserPathOS(dir string) bool {
+	for _, p := range filepath.SplitList(os.Getenv("PATH")) {
+		if samePath(runtime.GOOS, p, dir) {
+			return true
+		}
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return false
+	}
+	for _, name := range []string{".zshrc", ".bashrc", ".bash_profile", ".profile"} {
+		if rawBytes, err := os.ReadFile(filepath.Join(home, name)); err == nil {
+			if strings.Contains(string(rawBytes), unixBlockStart) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func addDirToUserPathOS(dir string) (bool, string, error) {
 	for _, p := range filepath.SplitList(os.Getenv("PATH")) {
 		if samePath(runtime.GOOS, p, dir) {

@@ -110,4 +110,35 @@ func TestPromptStateAndCopyExecutable(t *testing.T) {
 	if same2, err2 := CopyExecutable(dst, dst); !same2 || err2 != nil {
 		t.Fatalf("self-copy = (%v, %v), want (true, nil)", same2, err2)
 	}
+
+	// Simulate clicking a Downloads copy after already installing to DefaultInstallDir
+	// while the parent Explorer process still has a stale PATH (inPath=false).
+	fakeHome := t.TempDir()
+	t.Setenv("HOME", fakeHome)
+	t.Setenv("LOCALAPPDATA", filepath.Join(fakeHome, "AppData", "Local"))
+	installDir, err := DefaultInstallDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	targetExe := TargetExecutable(installDir, runtime.GOOS)
+	if err := os.MkdirAll(filepath.Dir(targetExe), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(targetExe, []byte("installed"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	state2 := t.TempDir()
+	downloadsCopy := filepath.Join(fakeHome, "Downloads", "shtech-connect")
+	if shouldOfferPromptWithCheck(state2, false, downloadsCopy, func(string) bool { return true }) {
+		t.Fatal("must NOT prompt again when dir is already in live user PATH and target binary exists")
+	}
+	if err := MarkInstalled(state2, targetExe); err != nil {
+		t.Fatal(err)
+	}
+	if !HasInstalledPrompt(state2) {
+		t.Fatal("expected HasInstalledPrompt=true after MarkInstalled")
+	}
+	if shouldOfferPromptWithCheck(state2, false, downloadsCopy, func(string) bool { return false }) {
+		t.Fatal("must NOT prompt again after MarkInstalled when target binary exists")
+	}
 }

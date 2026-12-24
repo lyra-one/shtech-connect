@@ -7,17 +7,31 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+
+	"github.com/mythologyli/zju-connect/internal/shtech/pac"
 )
 
+const generatedScriptHeader = "// 由 shtech-connect clash snippet 生成（Clash Verge Rev 全局扩展脚本）"
+
 type Status struct {
-	Running        bool   `json:"running"`
-	ConfigPath     string `json:"config_path,omitempty"`
-	HasProcessDir  bool   `json:"has_process_direct"`
-	HasLegacyZJU   bool   `json:"has_legacy_zju_direct,omitempty"`
-	HasAuthCIDR    bool   `json:"has_auth_cidr_direct"`
-	HasVPNRule     bool   `json:"has_vpn_direct"`
-	HasIDSRule     bool   `json:"has_ids_direct"`
-	Summary        string `json:"summary"`
+	Running          bool   `json:"running"`
+	ConfigPath       string `json:"config_path,omitempty"`
+	HasProcessDir    bool   `json:"has_process_direct"`
+	HasLegacyZJU     bool   `json:"has_legacy_zju_direct,omitempty"`
+	HasAuthCIDR      bool   `json:"has_auth_cidr_direct"`
+	HasVPNRule       bool   `json:"has_vpn_direct"`
+	HasIDSRule       bool   `json:"has_ids_direct"`
+	HasCampusSplit   bool   `json:"has_campus_split"`
+	HasAcademicSplit bool   `json:"has_academic_split"`
+	Summary          string `json:"summary"`
+}
+
+func (s Status) DirectRulesOK() bool {
+	return s.HasProcessDir && s.HasAuthCIDR && s.HasVPNRule && s.HasIDSRule
+}
+
+func (s Status) SplitRulesOK() bool {
+	return s.DirectRulesOK() && s.HasCampusSplit && s.HasAcademicSplit
 }
 
 func ConfigCandidates() []string {
@@ -58,6 +72,11 @@ func InspectContent(binaryName, content, configPath string, running bool) Status
 		st.HasAuthCIDR = strings.Contains(content, "IP-CIDR,59.78.171.0/24,DIRECT")
 		st.HasVPNRule = strings.Contains(content, "DOMAIN,vpn.shanghaitech.edu.cn,DIRECT")
 		st.HasIDSRule = strings.Contains(content, "DOMAIN,ids.shanghaitech.edu.cn,DIRECT")
+		st.HasCampusSplit = strings.Contains(content, "DOMAIN-SUFFIX,shanghaitech.edu.cn,ZJU") &&
+			strings.Contains(content, "IP-CIDR,10.19.0.0/16,ZJU")
+		st.HasAcademicSplit = strings.Contains(content, "DOMAIN-SUFFIX,ieee.org,ZJU") &&
+			strings.Contains(content, "DOMAIN-SUFFIX,nature.com,ZJU") &&
+			strings.Contains(content, "DOMAIN-SUFFIX,cnki.net,ZJU")
 	}
 	switch {
 	case !st.Running && st.ConfigPath == "":
@@ -66,12 +85,14 @@ func InspectContent(binaryName, content, configPath string, running bool) Status
 		st.Summary = "已安装 Clash，但当前未运行"
 	case st.ConfigPath == "":
 		st.Summary = "Clash 正在运行，但未找到生效配置 clash-verge.yaml"
-	case st.HasProcessDir && st.HasAuthCIDR && st.HasVPNRule && st.HasIDSRule:
-		st.Summary = "Clash 正在运行，DIRECT 直连规则完整"
+	case st.SplitRulesOK():
+		st.Summary = "Clash 正在运行，DIRECT 与校园/科研期刊分流规则完整"
+	case st.DirectRulesOK():
+		st.Summary = "Clash 正在运行，DIRECT 规则完整，但缺少校园网(10.19.0.0/16)或科研期刊分流规则"
 	case !st.HasProcessDir && st.HasLegacyZJU && st.HasAuthCIDR && st.HasVPNRule && st.HasIDSRule:
 		st.Summary = fmt.Sprintf("Clash 正在运行，缺少 PROCESS-NAME,%s,DIRECT（仅发现旧规则 zju-connect）", binaryName)
 	default:
-		st.Summary = "Clash 正在运行，缺少推荐的 DIRECT 直连规则"
+		st.Summary = "Clash 正在运行，缺少推荐的 DIRECT/分流规则"
 	}
 	return st
 }
@@ -113,6 +134,15 @@ func ScriptCandidates() []string {
 	}
 }
 
+func renderAcademicRuleLines() string {
+	academic, _ := pac.FilterSpecificDomains(pac.DefaultAcademicDomains)
+	var b strings.Builder
+	for _, d := range academic {
+		fmt.Fprintf(&b, "    \"DOMAIN-SUFFIX,%s,ZJU\",\n", d)
+	}
+	return b.String()
+}
+
 func RenderScript(targetOS, socksAddr string) string {
 	if targetOS == "" {
 		targetOS = runtime.GOOS
@@ -133,10 +163,10 @@ func RenderScript(targetOS, socksAddr string) string {
 		dnsNote = "自动跟随物理网卡 DHCP DNS；若不生效可改为具体网卡名（如 dhcp://wlan0）"
 	}
 
-	return fmt.Sprintf(`// 由 shtech-connect clash snippet 生成（Clash Verge Rev 全局扩展脚本）
+	return fmt.Sprintf(`%s
 // 说明：由于 Clash TUN 在系统底层拦截全局路由与 DNS，需要以下最小共存规则：
 //   1. shtech-connect 自身、CAS 登录页(ids) 与 VPN 入口(vpn) 走 DIRECT（防回环死锁）；
-//   2. 校内域名与网段走本地 SOCKS5 %s:%s；
+//   2. 校内域名、10.13/10.15/10.19 网段与常见科研期刊/数据库走本地 SOCKS5 %s:%s；
 //   3. ids / vpn 排除 fake-ip，确保握手拿到真实 IP。
 
 function main(config, profileName) {
@@ -161,7 +191,8 @@ function main(config, profileName) {
     "DOMAIN-SUFFIX,shanghaitech.edu.cn,ZJU",
     "IP-CIDR,10.15.0.0/16,ZJU,no-resolve",
     "IP-CIDR,10.13.0.0/16,ZJU,no-resolve",
-    ...base
+    "IP-CIDR,10.19.0.0/16,ZJU,no-resolve",
+%s    ...base
   ];
 
   // %s
@@ -182,7 +213,7 @@ function main(config, profileName) {
 
   return config;
 }
-`, host, port, host, port, procName, dnsNote, idsDNS)
+`, generatedScriptHeader, host, port, host, port, procName, renderAcademicRuleLines(), dnsNote, idsDNS)
 }
 
 // PatchOrCreateScript safely computes updated Script.js content without silently
@@ -199,6 +230,13 @@ func PatchOrCreateScript(existing string, targetOS, socksAddr string) (updated s
 
 	if strings.TrimSpace(existing) == "" {
 		return RenderScript(targetOS, socksAddr), true, "create", nil
+	}
+	if strings.Contains(existing, generatedScriptHeader) {
+		rendered := RenderScript(targetOS, socksAddr)
+		if strings.TrimSpace(existing) == strings.TrimSpace(rendered) {
+			return existing, false, "already_configured", nil
+		}
+		return rendered, true, "upgrade_generated", nil
 	}
 	if strings.Contains(existing, wantRule) {
 		return existing, false, "already_configured", nil
